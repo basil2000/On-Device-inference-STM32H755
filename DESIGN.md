@@ -1,0 +1,862 @@
+# Dual-Core Face Verification on STM32H755 — Design Document
+
+**Course:** ENPM615 — Final Project
+**Board:** NUCLEO-H755ZI-Q (STM32H755ZIT6: Cortex-M7 @ 480 MHz + Cortex-M4 @ 240 MHz)
+**Host:** MacBook Pro webcam + Python 3 (OpenCV for capture only, pyserial)
+**Last updated:** 2026-11-07
+
+---
+
+## 1. Overview
+
+The user presses the blue button on the board to **arm** it. The user then takes **6 photos**
+with our Python script on the Mac (`host/take_pic.py`): it shows a live webcam preview, and
+each press of **SPACE** saves the camera frame as a JPEG and sends that **JPEG file unchanged**
+over the USB cable to the board. Saving the frame as a JPEG (what any camera app does) is the
+only thing the Mac does. It does **no image processing**: no grayscale, no resizing, no face finding.
+
+On the board, all image work happens on-chip:
+
+| Stage | Done by | What happens |
+|-------|---------|--------------|
+| 1. Receive | **Cortex-M4** | Receives the photo in 4 KB pieces and checks each piece for errors |
+| 2. Decompress | **Hardware JPEG decoder** | Turns the compressed JPEG bytes back into real pixels |
+| 3. Shrink | **Cortex-M4** | Keeps only brightness (grayscale) and averages the pixels down to **160×120**, stored in slot 0–5 |
+| 4. Find face | **Cortex-M7** | Viola-Jones face detection (classical computer vision) |
+| 5. Recognise | **Cortex-M7** | Crops the face to 64×64 and a small int8 CNN answers "is this me?" |
+| 6. Decide | **Cortex-M7** | Majority vote over the 6 photos (≥ 4 yes → MATCH) |
+| 7. Show | **Cortex-M4** | **Green LED blinks** = match, **red LED blinks** = no match, result also sent to the Mac |
+
+### 1.1 Who does what
+
+| Worker | Role | Why |
+|--------|------|-----|
+| **Cortex-M4** (240 MHz) | Input side: serial port, protocol, JPEG decoder control, shrinking, button, LEDs | Handles the steady flow of incoming data and stays responsive |
+| **JPEG codec** (hardware block) | Decompression only | A dedicated circuit, much faster than doing it in software |
+| **Cortex-M7** (480 MHz, FPU) | Analysis side: face detection + recognition | The fastest core does the heaviest maths, uninterrupted |
+
+**Ownership rule:** every peripheral (GPIO, LEDs, button, USART3, JPEG codec) is controlled
+**only by the M4**. The M7 only touches shared memory and the hardware semaphore (HSEM).
+
+---
+
+## 2. How It Works — Background
+
+### 2.1 Programming the board vs. running it
+
+These are two separate things:
+
+**A. Programming (done once, before the demo).** We write the C firmware in STM32CubeIDE.
+Clicking *Run* sends it over the USB cable to the **ST-LINK** chip (the small section of the
+Nucleo near the USB connector). ST-LINK writes it into the STM32's **flash memory**, where
+it stays after power-off.
+
+**B. Running (every time a photo is taken).**
+
+```
+① take_pic.py (ours)     user presses SPACE: webcam frame saved as photo.jpg (1920×1080)
+② take_pic.py (ours)     reads the file's bytes, sends them out the USB port
+③ USB cable → ST-LINK    turns USB data into plain serial signals (TX/RX wires)
+④ USART3 (STM32 serial)  receives the bytes
+⑤ M4 firmware (ours)     feeds the bytes to the JPEG decoder, shrinks the result
+⑥ RAM                    the small 160×120 image is stored in slot k
+```
+
+On the Mac, the board appears as a serial device such as `/dev/cu.usbmodem1234`. The same
+USB cable does both jobs: programming and the serial link.
+
+### 2.2 Flash vs. RAM
+
+| | Flash (~2 MB) | RAM (~1 MB) |
+|---|---|---|
+| Holds | Program code, face-detector tables, CNN weights | Photos being processed, working buffers |
+| Written | Once, when programming | Constantly while running |
+| After power-off | Kept | Lost |
+
+The photos are temporary, so they go in **RAM**.
+
+### 2.3 A custom protocol on top of the serial port
+
+A serial port is just a stream of bytes with no boundaries. So we define our **own rules**
+(a protocol) that the Python script and the M4 firmware both follow:
+
+1. The Mac first sends **PHOTO_START**: "a photo for slot 0 is coming, it is 312 456 bytes".
+2. It then sends the JPEG in **4 KB pieces (CHUNKs)**, each with a sequence number and a
+   **CRC** checksum. The board answers `OK` after each piece, and the Mac waits for it.
+3. It ends with **PHOTO_END**, which carries a CRC of the whole file.
+4. The board replies `ACK 0` once the photo is decoded and stored. Then the Mac sends the next photo.
+
+```
+Our custom protocol   ← we write this (START / CHUNK / END, OK / ACK / NAK, CRC)
+Serial port (UART)    ← exists already: moves bytes
+USB + ST-LINK         ← exists already
+```
+
+**Why pieces?** The board never holds the whole photo. It only holds about 8 KB of JPEG and
+one small strip of decoded pixels at a time. The `OK` reply stops the Mac from sending too
+fast. A corrupted piece is resent on its own (4 KB) instead of the whole photo.
+
+### 2.4 What the JPEG decoder does
+
+A `.jpg` file **does not contain pixels**. It is compressed, like a `.zip` for photos.
+
+```
+1920×1080 color photo = 6 220 800 bytes of pixels
+the same photo as JPEG =   ~312 000 bytes            (≈ 20× smaller)
+```
+
+JPEG splits the image into 8×8-pixel squares. It stores each square as a short "recipe" of
+numbers, not 64 pixel values. The decoder rebuilds the real pixels:
+
+| Step | What happens | Analogy |
+|------|--------------|---------|
+| 1. Header | Reads photo size and decoding tables | Reading the instructions page |
+| 2. Huffman decode | Unpacks short codes into numbers | Morse code → letters |
+| 3. Dequantize | Scales numbers back up | Un-rounding the recipe |
+| 4. Inverse DCT | Rebuilds each 8×8 square of pixels | Cooking from the recipe |
+
+The output is pixel blocks in **YCbCr** form. **Y = brightness**, which is exactly the
+grayscale image. **Cb and Cr = color**, and we ignore them. The STM32H755 has this decoder
+as a **separate hardware block**. The M4 only starts it, feeds it bytes, and collects pixels.
+**The decoder does not shrink.** It outputs full-size pixels, and the M4 shrinks them.
+
+### 2.5 How much to shrink, and why 6 photos fit
+
+| Size (grayscale, 1 byte/pixel) | 1 photo | 6 photos | Fits in ~1 MB RAM? |
+|---|---|---|---|
+| 1920×1080 (webcam original) | 2 MB | 12 MB | ✗ not even one |
+| 640×480 | 300 KB | 1.8 MB | ✗ |
+| 320×240 | 75 KB | 450 KB | ⚠️ leaves no room for face detection |
+| **160×120 (chosen)** | **19 KB** | **115 KB** | ✅ |
+
+Shrinking a 1920×1080 photo:
+```
+keep the centre 1440×1080 (4:3 shape, drops the empty left/right edges)
+→ average every 9×9 block of pixels into 1 pixel → 160×120
+```
+A face in front of a MacBook ends up about 50–60 px tall at this size, which is enough for
+detection and recognition. Six photos are kept because one bad photo (a blink or blur)
+cannot change a 4-of-6 vote.
+
+---
+
+## 3. Requirements
+
+### 3.1 Functional
+| ID | Requirement |
+|----|-------------|
+| FR-1 | Pressing the user button (B1) while IDLE arms the board and clears all 6 slots. |
+| FR-2 | The Mac script (`take_pic.py`) captures a webcam photo on each SPACE press, saves it as a baseline JPEG, and sends the file **unmodified** to the next slot (0–5). |
+| FR-3 | Photos are sent in ≤ 4 KB chunks. Each chunk has a CRC-32 and is acknowledged. The whole file is also CRC-checked. |
+| FR-4 | The M4 decodes each JPEG with the **hardware JPEG codec**, uses only the Y (brightness) channel, and shrinks it to 160×120 by area averaging. |
+| FR-5 | Photos of any size from 160×120 to 2400×1800 (after 4:3 centre crop) are accepted. Progressive JPEGs are rejected with a clear error. |
+| FR-6 | After the 6th photo is stored, the M4 tells the M7 to start processing. |
+| FR-7 | The M7 detects the face in each 160×120 image (Haar cascade), crops it, and resizes it to 64×64. |
+| FR-8 | The M7 classifies each crop with the CNN. A photo with no detected face counts as a **NO** vote. |
+| FR-9 | MATCH if ≥ 4 of 6 votes are yes. |
+| FR-10 | MATCH → green LED (LD1) blinks. NO-MATCH → red LED (LD3) blinks. The decision and face boxes are sent to the Mac. |
+| FR-11 | Pressing the button while receiving cancels the session. 60 s with no data causes a timeout. |
+
+### 3.2 Non-functional
+| ID | Requirement |
+|----|-------------|
+| NFR-1 | Transfer of a ~300 KB photo ≤ 5 s at 921 600 baud. |
+| NFR-2 | Decoding and shrinking keep up with the transfer (no extra wait after the last chunk beyond ~100 ms). |
+| NFR-3 | Detection + classification ≤ 150 ms per photo on the M7. |
+| NFR-4 | No dynamic memory allocation. Bare-metal, event-driven firmware, no RTOS. |
+| NFR-5 | Vision code is portable C99 with no HAL calls, so the same source compiles on the Mac for testing. |
+
+---
+
+## 4. Hardware Resources
+
+| Resource | Pin / Instance | Owner | Use |
+|----------|---------------|-------|-----|
+| LD1 Green | PB0 | M4 | MATCH indicator |
+| LD2 Yellow | PE1 | M4 | Status (idle / receiving / busy) |
+| LD3 Red | PB14 | M4 | NO-MATCH / error |
+| B1 User button | PC13 (active high, EXTI13) | M4 | Arm / cancel |
+| USART3 (ST-LINK VCP) | PD8 TX / PD9 RX | M4 | Mac link over the ST-LINK USB cable |
+| DMA1 stream | — | M4 | USART3 RX into a ring buffer |
+| **JPEG codec** | D1 domain, AHB3 | M4 | Hardware JPEG decompression (interrupt mode) |
+| CRC unit | — | M4 | CRC-32 of chunks and of the whole file |
+| HSEM | IDs 0, 1, 2 | Both | Inter-core signalling |
+| FPU | — | M7 | Detector thresholds, resize |
+| DWT cycle counter | — | Both | Timing each stage |
+
+---
+
+## 5. Memory Map & Shared Data
+
+### 5.1 Placement
+
+| Region | Address | Size | Contents |
+|--------|---------|------|----------|
+| Flash bank 1 | 0x0800_0000 | 1 MB | M7 code + Haar cascade tables (~100–150 KB) + CNN weights (~20–40 KB) |
+| Flash bank 2 | 0x0810_0000 | 1 MB | M4 code |
+| DTCM | 0x2000_0000 | 128 KB | M7 stack + CNN activations |
+| AXI SRAM | 0x2400_0000 | 512 KB | M7 vision buffers (~183 KB) |
+| **SRAM1** | 0x3000_0000 | 128 KB | **6 image slots** (6 × 19 200 B = 115 200 B), shared with M7 |
+| SRAM2 | 0x3002_0000 | 128 KB | M4 private: UART ring, chunk buffers, shrink accumulators, stack |
+| SRAM3 | 0x3004_0000 | 32 KB | M4: JPEG decoder output buffers |
+| SRAM4 | 0x3800_0000 | 64 KB | Shared control block (mailbox) |
+
+### 5.2 RAM budget
+
+| Item | Where | Size |
+|------|-------|------|
+| 6 slots × 160×120 | SRAM1 | 115.2 KB |
+| UART DMA ring buffer | SRAM2 | 2 KB |
+| Chunk buffers (2 × 4 KB) | SRAM2 | 8 KB |
+| Shrink accumulators: sum u16 + count u8 per output pixel | SRAM2 | 57.6 KB |
+| Crop/scale lookup tables (`xmap`, `ymap`) | SRAM2 | ~4.2 KB |
+| M4 stack + data | SRAM2 | ~16 KB |
+| JPEG output buffers (2 × 12 288 B) | SRAM3 | 24.6 KB |
+| M7 vision buffers (equalised frame, integral images, crop) | AXI SRAM | ~183 KB |
+| CNN activations + M7 stack | DTCM | ~40 KB |
+| **Total** | | **≈ 450 KB of ~1 MB** |
+
+The accumulator limit is 15 × 15 source pixels per output pixel, so 225 × 255 = 57 375
+fits in u16. That covers photos up to 2400×1800 after the 4:3 crop.
+
+### 5.3 Cache coherency
+
+The M7 has a D-cache and the M4 does not.
+- The M7's **MPU** marks SRAM4 (control block) as non-cacheable, shareable.
+- Before reading a slot, the M7 calls `SCB_InvalidateDCache_by_Addr()` on it.
+- Both cores put a `__DMB()` between writing data and raising an HSEM notification.
+
+### 5.4 Shared structures (`Common/shared.h`)
+
+```c
+#define FRAME_W        160
+#define FRAME_H        120
+#define FRAME_BYTES    (FRAME_W * FRAME_H)    /* 19200 */
+#define NUM_SLOTS      6
+#define CROP_SIZE      64
+#define VOTE_THRESHOLD 4
+#define CHUNK_MAX      4096
+
+#define HSEM_CM7_READY  0   /* M7 -> M4 */
+#define HSEM_JOB        1   /* M4 -> M7 */
+#define HSEM_RESULT     2   /* M7 -> M4 */
+
+typedef enum { JOB_NONE = 0, JOB_PENDING, JOB_RUNNING, JOB_DONE, JOB_ERROR } job_status_t;
+typedef enum { DEC_NONE = 0, DEC_MATCH, DEC_NO_MATCH } decision_t;
+
+typedef struct { uint8_t found, x, y, w, h; } face_box_t;   /* 160x120 coords */
+
+/* SRAM1 0x3000_0000 */
+typedef struct { uint8_t px[NUM_SLOTS][FRAME_BYTES]; } frame_store_t;
+
+/* SRAM4 0x3800_0000, non-cacheable on M7 */
+typedef struct {
+    volatile uint32_t     magic;            /* 0xFACEFACE */
+    volatile uint32_t     cm7_ready;
+    volatile uint32_t     job_id;
+    volatile uint8_t      slot_valid_mask;  /* bit i = slot i decoded + stored */
+    volatile uint16_t     src_w[NUM_SLOTS], src_h[NUM_SLOTS];  /* original photo size */
+    volatile job_status_t status;
+    volatile decision_t   decision;
+    volatile uint8_t      yes_votes;
+    volatile face_box_t   box[NUM_SLOTS];
+    volatile int8_t       score_q[NUM_SLOTS];
+    volatile uint32_t     detect_cycles[NUM_SLOTS];
+    volatile uint32_t     classify_cycles[NUM_SLOTS];
+} shared_ctrl_t;
+```
+
+### 5.5 Inter-core signalling (HSEM)
+
+The receiver enables the HSEM notification interrupt for a semaphore ID. The sender does
+`HAL_HSEM_FastTake(id)` and then `HAL_HSEM_Release(id, 0)`, which fires
+`HAL_HSEM_FreeCallback()` on the receiver. The data lives in `shared_ctrl_t`, and the HSEM
+is only a doorbell.
+
+---
+
+## 6. Host ↔ Board Protocol (USART3, 921 600 8N1)
+
+### 6.1 Mac → Board: binary frames
+
+Every frame has the same layout:
+
+| Offset | Field | Size | Notes |
+|--------|-------|------|-------|
+| 0 | SOF1 | 1 | `0xA5` |
+| 1 | SOF2 | 1 | `0x5A` |
+| 2 | TYPE | 1 | see below |
+| 3 | SLOT | 1 | 0–5 |
+| 4 | SEQ | 2 | chunk number (u16 LE), 0 for other types |
+| 6 | LEN | 2 | payload length (u16 LE), ≤ 4096 |
+| 8 | PAYLOAD | LEN | |
+| 8+LEN | CRC32 | 4 | CRC-32 (IEEE, = Python `zlib.crc32`) over bytes 2 … 7+LEN |
+
+| TYPE | Name | Payload |
+|------|------|---------|
+| `0x01` | PHOTO_START | u32 total JPEG size in bytes |
+| `0x02` | PHOTO_CHUNK | up to 4096 bytes of the JPEG file, in order |
+| `0x03` | PHOTO_END | u32 CRC-32 of the **whole** JPEG file |
+| `0x04` | CANCEL | — |
+| `0x05` | PING | — |
+| `0x06` | DUMP | — (debug: board sends back slot's 160×120 pixels) |
+
+### 6.2 Board → Mac: ASCII lines (`\n` terminated)
+
+| Message | Meaning |
+|---------|---------|
+| `READY` / `PONG` | Board up / reply to PING |
+| `ARMED` | Button pressed, ready for photo 0 |
+| `START_OK <slot>` | Decoder started, send chunks |
+| `OK <slot> <seq>` | Chunk received and accepted. Send the next one. |
+| `ACK <slot> <W>x<H>` | Photo fully decoded, shrunk and stored (reports original size) |
+| `NAK <slot> <seq\|-> <reason>` | Rejected. Reasons: `CRC`, `SEQ`, `HDR`, `TIMEOUT`, `NOT_ARMED`, `BUSY`, `FORMAT` (e.g. progressive), `TOO_LARGE`, `JPEG` (decode error), `FILECRC` |
+| `DUMP <slot> 19200` + raw bytes | Debug image readback |
+| `FACE <slot> <x> <y> <w> <h> <score>` / `FACE <slot> NONE` | Detection result per photo |
+| `RESULT <MATCH\|NO_MATCH> <yes>/6` | Final decision |
+| `CANCELLED` / `ERR <reason>` | Session ended early |
+
+### 6.3 Rules
+- **Stop-and-wait:** the Mac sends one chunk, then waits for `OK` (1 s timeout, 3 tries).
+  The board only sends `OK` when it has a free chunk buffer, which gives automatic flow control.
+- **Duplicates:** if `OK` is lost and the Mac resends the same chunk (same SEQ), the board
+  replies `OK` again **but does not feed it to the decoder twice**. The decoder cannot "undo" data.
+- **Photos in order:** slot must equal the number of photos already stored. A `PHOTO_START`
+  for a slot that is already stored gets `ACK` again, so a lost ACK is harmless.
+- **Whole-photo retry:** on `NAK … JPEG` or `FILECRC`, the Mac restarts that photo from
+  PHOTO_START (at most 2 times).
+- **Timing:** a 300 KB photo is ~77 chunks. 300 KB × 10 bits / 921 600 baud ≈ 3.3 s, plus about
+  77 × 3 ms of turnaround ≈ **3.6 s per photo**.
+
+---
+
+## 7. Finite State Machines
+
+All M4 logic is **event-driven and run-to-completion**. ISRs (UART/DMA, EXTI, JPEG, HSEM,
+SysTick) only push events into a ring queue. `main()` pops one event at a time and passes
+it to the FSMs.
+
+```
+ISRs → event queue → dispatcher → { Session, Parser, Photo-RX/Decode, Button, LED }
+```
+
+| FSM | Core | Purpose |
+|-----|------|---------|
+| FSM-1 Session | M4 | Overall session control |
+| FSM-2 Frame Parser | M4 | Byte-level protocol decoding |
+| FSM-3 Photo Receive & Decode | M4 | One photo: chunks → JPEG codec → shrink → slot |
+| FSM-4 Button Debouncer | M4 | Clean button events |
+| FSM-5 LED Indicator | M4 | LED patterns |
+| FSM-6 Job Controller | M7 | Job lifecycle on the compute core |
+| FSM-7 Vision Pipeline | M7 | Per photo: detect → crop → classify |
+| FSM-8 Host App | Mac | Capture, send, retry, display |
+
+### 7.1 FSM-1 — M4 Session (main controller)
+
+```mermaid
+stateDiagram-v2
+    [*] --> BOOT
+    BOOT --> WAIT_CM7 : peripherals initialised
+    WAIT_CM7 --> IDLE : EV_CM7_READY / send READY
+    WAIT_CM7 --> ERROR : 3 s timeout / ERR CM7
+
+    IDLE --> ARMED : EV_BTN / n=0, clear slots, send ARMED
+    IDLE --> IDLE : photo frame / NAK NOT_ARMED
+
+    ARMED --> ARMED : photo frame / pass to FSM-3
+    ARMED --> ARMED : EV_PHOTO_OK [n<5] / n++, LED pulse
+    ARMED --> ARMED : EV_PHOTO_FAIL / wait for Mac to resend
+    ARMED --> PROC_WAIT : EV_PHOTO_OK [n==5] / post job, ring HSEM_JOB
+    ARMED --> IDLE : EV_BTN or CANCEL / abort decoder, send CANCELLED
+    ARMED --> ERROR : 60 s no data / ERR TIMEOUT
+
+    PROC_WAIT --> SHOW_RESULT : EV_RESULT [DONE] / send FACE lines + RESULT
+    PROC_WAIT --> ERROR : EV_RESULT [ERROR] or 5 s timeout
+    PROC_WAIT --> PROC_WAIT : photo frame / NAK BUSY
+
+    SHOW_RESULT --> IDLE : 5 s elapsed
+    SHOW_RESULT --> ARMED : EV_BTN / new session
+    ERROR --> IDLE : 3 s elapsed or EV_BTN
+```
+
+| # | Current | Event | Guard | Action | Next |
+|---|---------|-------|-------|--------|------|
+| 1 | BOOT | init done | — | init GPIO, USART3+DMA, CRC, JPEG codec, HSEM notify IDs 0, 2 | WAIT_CM7 |
+| 2 | WAIT_CM7 | EV_CM7_READY | `cm7_ready==1` | send `READY` | IDLE |
+| 3 | WAIT_CM7 | EV_TICK | t > 3 s | send `ERR CM7` | ERROR |
+| 4 | IDLE | EV_BTN | — | `slot_valid_mask=0`, n=0, `job_id++`, send `ARMED` | ARMED |
+| 5 | IDLE | PHOTO_* frame | — | send `NAK <slot> - NOT_ARMED` | IDLE |
+| 6 | ARMED | PHOTO_* frame | — | forward to FSM-3, reset inactivity timer | ARMED |
+| 7 | ARMED | EV_PHOTO_OK | n < 5 | set bit n, n++, LED pulse | ARMED |
+| 8 | ARMED | EV_PHOTO_FAIL | — | (FSM-3 already sent NAK) | ARMED |
+| 9 | ARMED | EV_PHOTO_OK | n == 5 | set bit 5, `status=PENDING`, `__DMB()`, ring `HSEM_JOB` | PROC_WAIT |
+| 10 | ARMED | EV_BTN / CANCEL | — | FSM-3 abort, send `CANCELLED` | IDLE |
+| 11 | ARMED | EV_TICK | idle > 60 s | FSM-3 abort, send `ERR TIMEOUT` | ERROR |
+| 12 | PROC_WAIT | EV_RESULT | DONE | send 6 × `FACE …` + `RESULT …`, LED ← decision | SHOW_RESULT |
+| 13 | PROC_WAIT | EV_RESULT / EV_TICK | ERROR or t > 5 s | send `ERR PROC` | ERROR |
+| 14 | PROC_WAIT | PHOTO_* frame | — | send `NAK <slot> - BUSY` | PROC_WAIT |
+| 15 | SHOW_RESULT | EV_TICK | t > 5 s | — | IDLE |
+| 16 | SHOW_RESULT | EV_BTN | — | same as #4 | ARMED |
+| 17 | ERROR | EV_TICK / EV_BTN | t > 3 s or button | — | IDLE |
+
+---
+
+### 7.2 FSM-2 — M4 Frame Parser (byte level)
+
+The parser reads bytes from the UART DMA ring buffer. The payload is copied into a free
+**chunk buffer**, and it is only passed on if the CRC matches.
+
+```mermaid
+stateDiagram-v2
+    [*] --> HUNT_SOF1
+    HUNT_SOF1 --> HUNT_SOF2 : byte == 0xA5
+    HUNT_SOF1 --> HUNT_SOF1 : other byte
+    HUNT_SOF2 --> HEADER : byte == 0x5A / crc_init
+    HUNT_SOF2 --> HUNT_SOF1 : other byte
+    HEADER --> HEADER : collect bytes 2..7
+    HEADER --> PAYLOAD : header valid and LEN>0 / dst = free chunk buffer
+    HEADER --> CRC : header valid and LEN==0
+    HEADER --> HUNT_SOF1 : header invalid / EV_FRAME_BAD HDR
+    PAYLOAD --> PAYLOAD : byte / copy to dst, crc_update
+    PAYLOAD --> CRC : LEN bytes received
+    CRC --> HUNT_SOF1 : CRC match / emit EV_FRAME type slot seq buf
+    CRC --> HUNT_SOF1 : CRC mismatch / EV_FRAME_BAD CRC
+    HEADER --> HUNT_SOF1 : 100 ms gap / EV_FRAME_BAD TIMEOUT
+    PAYLOAD --> HUNT_SOF1 : 100 ms gap / EV_FRAME_BAD TIMEOUT
+    CRC --> HUNT_SOF1 : 100 ms gap / EV_FRAME_BAD TIMEOUT
+```
+
+**Header check:** `TYPE ∈ 1..6`, `SLOT < 6`, `LEN ≤ 4096`, and `LEN == 4` for START and END.
+A failed check sends the parser back to HUNT_SOF1, so it resyncs on the next `A5 5A`.
+
+---
+
+### 7.3 FSM-3 — M4 Photo Receive & JPEG Decode (one photo)
+
+This FSM connects three things: chunks arriving from the Mac, the **hardware JPEG codec**,
+and the **shrink** step.
+
+**How the M4 talks to the JPEG codec (HAL interrupt mode):**
+
+| Codec callback (ISR) | Meaning | What the ISR does |
+|----------------------|---------|-------------------|
+| `HAL_JPEG_GetDataCallback` | "I finished this input piece, give me more" | If the next chunk is ready, hand it over. Otherwise pause input and post `EV_JPEG_NEED_DATA`. |
+| `HAL_JPEG_InfoReadyCallback` | "I read the header" (width, height, color format) | post `EV_JPEG_INFO` |
+| `HAL_JPEG_DataReadyCallback` | "An output buffer is full of pixel blocks" | pause output, post `EV_JPEG_DATA(buf)` |
+| `HAL_JPEG_DecodeCpltCallback` | "Whole image decoded" | post `EV_JPEG_DONE` |
+| `HAL_JPEG_ErrorCallback` | Decode failure | post `EV_JPEG_ERR` |
+
+The shrinking itself runs in the main loop on `EV_JPEG_DATA`, not inside the ISR. Then the
+buffer is given back and output resumes. Two output buffers (ping-pong) let the codec fill
+one while the M4 shrinks the other.
+
+```mermaid
+stateDiagram-v2
+    [*] --> NO_PHOTO
+    NO_PHOTO --> WAIT_INFO : START [slot==n, size ok] / clear accumulators, start codec, send START_OK
+    NO_PHOTO --> NO_PHOTO : START [slot<n] / resend ACK (already stored)
+    NO_PHOTO --> NO_PHOTO : START [slot>n] / NAK SEQ
+    WAIT_INFO --> WAIT_INFO : CHUNK [seq ok] / feed codec, send OK
+    WAIT_INFO --> DECODING : EV_JPEG_INFO [supported and size ok] / build xmap and ymap
+    WAIT_INFO --> FAILED : EV_JPEG_INFO [unsupported or too large]
+    DECODING --> DECODING : CHUNK [seq==expected] / feed codec, send OK when buffer free
+    DECODING --> DECODING : CHUNK [seq==expected-1] / resend OK only
+    DECODING --> DECODING : EV_JPEG_DATA / add Y pixels to accumulators, return buffer
+    DECODING --> DRAINING : END [file CRC ok]
+    DECODING --> FAILED : END [file CRC bad] or EV_JPEG_ERR or 10 s gap
+    DRAINING --> DRAINING : EV_JPEG_DATA / add Y pixels to accumulators
+    DRAINING --> FINALIZE : EV_JPEG_DONE
+    DRAINING --> FAILED : EV_JPEG_ERR
+    FINALIZE --> NO_PHOTO : slot = sum / count, send ACK n WxH, emit EV_PHOTO_OK
+    FAILED --> NO_PHOTO : abort codec, send NAK reason, emit EV_PHOTO_FAIL
+```
+
+| # | Current | Event | Guard | Action | Next |
+|---|---------|-------|-------|--------|------|
+| 1 | NO_PHOTO | START | slot == n, size ≤ 4 MB | zero accumulators, `HAL_JPEG_Decode_IT()` (input paused), expected_seq = 0, running file CRC reset, send `START_OK n` | WAIT_INFO |
+| 2 | NO_PHOTO | START | slot < n | send `ACK slot …` again | NO_PHOTO |
+| 3 | WAIT_INFO / DECODING | CHUNK | seq == expected | update file CRC, give chunk to codec (resume input), expected++, send `OK` once a chunk buffer is free | same |
+| 4 | WAIT_INFO / DECODING | CHUNK | seq == expected − 1 | send `OK` only (duplicate) | same |
+| 5 | WAIT_INFO / DECODING | CHUNK | other seq | send `NAK n seq SEQ` | same |
+| 6 | WAIT_INFO | EV_JPEG_INFO | baseline, 4:3 crop height between 120 and 1800 | compute crop, build `xmap[]`, `ymap[]`, store `src_w/h` | DECODING |
+| 7 | WAIT_INFO | EV_JPEG_INFO | otherwise | reason = `FORMAT` / `TOO_LARGE` | FAILED |
+| 8 | DECODING / DRAINING | EV_JPEG_DATA | — | walk MCUs, add each Y pixel to `sum[ymap][xmap]`, `count++`, return buffer, resume output | same |
+| 9 | DECODING | END | file CRC matches | — | DRAINING |
+| 10 | DECODING | END / EV_JPEG_ERR / gap | CRC mismatch, error, or 10 s | reason = `FILECRC` / `JPEG` / `TIMEOUT` | FAILED |
+| 11 | DRAINING | EV_JPEG_DONE | — | — | FINALIZE |
+| 12 | FINALIZE | (entry) | — | `slot[y][x] = sum / count` for all 19 200 pixels, send `ACK n WxH`, emit EV_PHOTO_OK | NO_PHOTO |
+| 13 | FAILED | (entry) | — | `HAL_JPEG_Abort()`, send `NAK n - <reason>`, emit EV_PHOTO_FAIL | NO_PHOTO |
+
+**The shrink math (area averaging):**
+```
+From the JPEG header: W × H (e.g. 1920 × 1080)
+4:3 centre crop:      if W·3 ≥ H·4:  ch = H, cw = H·4/3, x0 = (W−cw)/2, y0 = 0
+                      else:          cw = W, ch = W·3/4, y0 = (H−ch)/2, x0 = 0
+Lookup tables:        xmap[x] = (x − x0)·160 / cw   (or "skip" if outside the crop)
+                      ymap[y] = (y − y0)·120 / ch
+For every decoded Y pixel p at (x, y):  sum[ymap[y]][xmap[x]] += p;  count[...]++
+Finally:              out = sum / count
+```
+For 1920×1080: crop 1440×1080 at x0 = 240, and every output pixel averages 9 × 9 = 81 source pixels.
+
+**Reading Y from the codec output:** pixels come out in **MCUs** (minimum coded units),
+left to right and top to bottom. For the usual 4:2:0 color JPEG, one MCU is 16×16 pixels
+= 4 Y blocks (8×8 each: top-left, top-right, bottom-left, bottom-right) + 1 Cb + 1 Cr
+= 384 bytes. We read the 4 Y blocks and skip Cb/Cr. The output buffer size (12 288 B) is a
+multiple of every MCU size (64, 192, 256, 384 B), so an MCU never splits across buffers.
+
+---
+
+### 7.4 FSM-4 — M4 Button Debouncer
+
+```mermaid
+stateDiagram-v2
+    [*] --> RELEASED
+    RELEASED --> DEBOUNCE : EXTI13 rising edge / t0 = now
+    DEBOUNCE --> PRESSED : 30 ms elapsed and pin high / emit EV_BTN
+    DEBOUNCE --> RELEASED : 30 ms elapsed and pin low (bounce)
+    PRESSED --> RELEASED : pin low for 30 ms
+```
+
+---
+
+### 7.5 FSM-5 — M4 LED Indicator
+
+| Pattern | Set by session state | Green LD1 | Yellow LD2 | Red LD3 |
+|---------|---------------------|-----------|------------|---------|
+| `PAT_BOOT` | BOOT / WAIT_CM7 | off | on solid | off |
+| `PAT_IDLE` | IDLE | off | 1 Hz heartbeat | off |
+| `PAT_ARMED` | ARMED | off | on. Flickers while chunks arrive. | off |
+| `PAT_BUSY` | PROC_WAIT | off | 10 Hz fast blink | off |
+| `PAT_MATCH` | SHOW_RESULT (MATCH) | **2 Hz blink, 5 s** | off | off |
+| `PAT_NOMATCH` | SHOW_RESULT (NO_MATCH) | off | off | **2 Hz blink, 5 s** |
+| `PAT_ERROR` | ERROR | off | on | on solid, 3 s |
+
+```mermaid
+stateDiagram-v2
+    [*] --> LED_OFF_PHASE
+    LED_OFF_PHASE --> LED_ON_PHASE : t >= off_ms / write ON mask
+    LED_ON_PHASE --> LED_OFF_PHASE : t >= on_ms / write OFF mask
+    LED_ON_PHASE --> LED_OFF_PHASE : new pattern / reset t
+    LED_OFF_PHASE --> LED_OFF_PHASE : new pattern / reset t
+```
+
+---
+
+### 7.6 FSM-6 — M7 Job Controller
+
+```mermaid
+stateDiagram-v2
+    [*] --> BOOT
+    BOOT --> INIT : clocks + MPU configured, M4 released
+    INIT --> SELF_TEST : cascade tables checked, CNN init OK
+    INIT --> FAULT : init error
+    SELF_TEST --> READY : golden image gives expected box and score
+    SELF_TEST --> FAULT : mismatch
+    READY --> WAIT_JOB : cm7_ready=1, ring HSEM_CM7_READY
+    WAIT_JOB --> WAIT_JOB : no event / WFI sleep
+    WAIT_JOB --> PREPARE : EV_JOB (HSEM_JOB)
+    PREPARE --> PROCESS : magic ok and mask==0x3F / status=RUNNING, i=0
+    PREPARE --> PUBLISH : invalid job / status=ERROR
+    PROCESS --> PROCESS : i<6 / run FSM-7 on slot i, i++
+    PROCESS --> DECIDE : i==6
+    DECIDE --> PUBLISH : decision = yes_votes>=4 ? MATCH : NO_MATCH
+    PUBLISH --> WAIT_JOB : status=DONE, DMB, ring HSEM_RESULT
+    FAULT --> FAULT : status=ERROR, cm7_ready=0, halt
+```
+
+| # | Current | Event / Condition | Action | Next |
+|---|---------|-------------------|--------|------|
+| 1 | BOOT | reset | 480 MHz clocks, MPU, I/D-cache on, release M4 | INIT |
+| 2 | INIT | cascade magic OK, `ai_network_create_and_init()` OK | — | SELF_TEST |
+| 3 | SELF_TEST | golden 160×120 image → expected box (±1 px) and score (±1) | — | READY |
+| 4 | READY | — | `cm7_ready=1`, `__DMB()`, ring HSEM 0, enable notify on HSEM 1 | WAIT_JOB |
+| 5 | WAIT_JOB | HSEM 1 notification | — | PREPARE |
+| 6 | PREPARE | `magic` OK and `slot_valid_mask == 0x3F` | `status=RUNNING` | PROCESS |
+| 7 | PROCESS (×6) | — | invalidate slot i cache, run FSM-7, store box, score, cycles | PROCESS / DECIDE |
+| 8 | DECIDE | — | majority vote | PUBLISH |
+| 9 | PUBLISH | — | `status=DONE`, `__DMB()`, ring HSEM 2 | WAIT_JOB |
+
+---
+
+### 7.7 FSM-7 — M7 Vision Pipeline (per 160×120 image)
+
+```mermaid
+stateDiagram-v2
+    [*] --> EQUALIZE
+    EQUALIZE --> INTEGRAL : histogram-equalised copy
+    INTEGRAL --> DETECT : integral + squared integral built
+    DETECT --> GROUP : at least 1 candidate window
+    DETECT --> NO_FACE : 0 candidates
+    GROUP --> CROP : best group has >= 3 neighbours
+    GROUP --> NO_FACE : no group survives
+    CROP --> NORMALIZE : box + 15% margin, bilinear resize to 64x64
+    NORMALIZE --> CLASSIFY : equalise crop, u8 to int8
+    CLASSIFY --> [*] : score, vote = score >= threshold
+    NO_FACE --> [*] : found=0, score=-128, vote = NO
+```
+
+| Stage | What it does | Est. cost on the M7 |
+|-------|--------------|---------------------|
+| EQUALIZE | Histogram → lookup table remap. Evens out lighting. | < 1 ms |
+| INTEGRAL | `ii` and `ii_sq` in one pass, so any rectangle sum takes 4 reads | < 1 ms |
+| DETECT | Viola-Jones sliding window (below) | ~10–80 ms (**measure**) |
+| GROUP | Merge overlapping hits, keep the biggest group (≥ 3 hits) | < 1 ms |
+| CROP | Expand box 15 %, bilinear resize to 64×64 | < 1 ms |
+| NORMALIZE | Equalise crop, u8 → int8 (`x − 128`) | < 1 ms |
+| CLASSIFY | X-CUBE-AI `ai_network_run()` | ~2–10 ms (**measure**) |
+
+**Viola-Jones cascade evaluation**
+```
+window base = 24x24 (OpenCV haarcascade_frontalface_default, converted to C tables)
+for scale s = 40/24, ×1.2 each step, while 24·s <= 120:
+    for each window position (step ≈ 2 px):
+        mean, stddev ← ii, ii_sq                   # lighting normalisation
+        for each of the 25 stages:
+            sum = Σ weak classifiers (2–3 rectangle sums each, 4 reads per rectangle)
+            if sum < stage threshold: reject window  # >90 % rejected in stages 0–1
+        if all stages passed: add candidate
+```
+Speed-ups if needed: minimum face 48 px, step 3 px, or the LBP cascade (integer-only).
+
+**Why classical CV instead of a second neural network:** it's explainable C code (~400 lines),
+needs about 180 KB of RAM, and shows real image processing on the MCU. A CNN detector
+(e.g. BlazeFace from the ST Model Zoo) is a stretch-goal comparison.
+
+---
+
+### 7.8 FSM-8 — Mac Host App (`take_pic.py`: capture + send)
+
+The script captures the photo itself and saves it as a JPEG. After that it **never changes
+the photo**: it only reads the file and sends its bytes.
+
+```mermaid
+stateDiagram-v2
+    [*] --> CONNECT
+    CONNECT --> WAIT_READY : open serial port 921600, open webcam
+    WAIT_READY --> WAIT_ARMED : READY or PONG / prompt press blue button
+    WAIT_ARMED --> CAPTURE : ARMED / k=0
+    CAPTURE --> CAPTURE : no key / show live preview
+    CAPTURE --> SEND_START : SPACE / save k.jpg (baseline), read bytes unchanged
+    SEND_START --> SEND_CHUNK : START_OK k / i=0
+    SEND_START --> WAIT_ARMED : NAK NOT_ARMED
+    SEND_CHUNK --> SEND_CHUNK : OK k i [more chunks] / i++
+    SEND_CHUNK --> SEND_CHUNK : NAK or 1 s timeout [tries<3] / resend chunk i
+    SEND_CHUNK --> SEND_END : OK for last chunk
+    SEND_CHUNK --> ABORT : tries exhausted / send CANCEL
+    SEND_END --> CAPTURE : ACK k [k<5] / k++
+    SEND_END --> WAIT_RESULT : ACK 5
+    SEND_END --> SEND_START : NAK JPEG or FILECRC [photo tries<2] / resend whole photo
+    WAIT_RESULT --> WAIT_RESULT : FACE line / store box and score
+    WAIT_RESULT --> SHOW : RESULT line
+    WAIT_RESULT --> ABORT : ERR or 5 s timeout
+    SHOW --> WAIT_ARMED : show the 6 photos with board-found boxes + decision
+    ABORT --> WAIT_ARMED
+```
+
+- **Capture:** OpenCV (`cv2.VideoCapture`, AVFoundation) at 1920×1080. JPEG quality 90,
+  progressive turned off, so the file always suits the hardware decoder.
+- **Preview:** mirrored on screen (like a selfie camera) with a 4:3 guide box and a face
+  oval. The **saved photo is not mirrored**.
+- **Storage:** every photo is kept in `host/captures/<timestamp>.jpg`. The file can be
+  resent if a transfer fails, and reused later as training data.
+- SPACE is ignored while a photo is being sent (~3 s each), so photos never queue up.
+- macOS asks once for **camera permission** for Terminal or VS Code
+  (*System Settings → Privacy & Security → Camera*).
+- Face boxes come back in 160×120 coordinates. The Mac maps them back (× scale + crop
+  offset) to draw them on the original photo.
+- Fallback: `--files a.jpg b.jpg …` sends existing JPEG files instead of using the webcam.
+
+---
+
+### 7.9 End-to-end sequence
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant Mac as Mac script
+    participant M4 as Cortex-M4
+    participant J as JPEG codec (HW)
+    participant M7 as Cortex-M7
+
+    M7->>M7: init cascade + CNN, self-test
+    M7-->>M4: HSEM 0 (ready)
+    M4->>Mac: READY
+    U->>M4: press B1
+    M4->>Mac: ARMED
+    loop 6 photos (k = 0..5)
+        U->>Mac: press SPACE
+        Mac->>Mac: save webcam frame as k.jpg
+        Mac->>M4: PHOTO_START slot k, size
+        M4->>J: start decode
+        M4->>Mac: START_OK k
+        loop ~60 chunks
+            Mac->>M4: CHUNK i (4 KB + CRC)
+            M4->>J: compressed bytes
+            J-->>M4: pixel blocks (full size, YCbCr)
+            M4->>M4: add Y into 160x120 accumulators
+            M4->>Mac: OK k i
+        end
+        Mac->>M4: PHOTO_END (file CRC)
+        J-->>M4: decode complete
+        M4->>M4: slot k = sum / count
+        M4->>Mac: ACK k 1920x1080
+    end
+    M4-->>M7: HSEM 1 (job ready)
+    loop 6 images
+        M7->>M7: equalise, integral, Haar detect, crop 64x64, CNN
+    end
+    M7-->>M4: HSEM 2 (result)
+    M4->>M4: green or red blink
+    M4->>Mac: FACE x6, RESULT MATCH 5/6
+```
+
+---
+
+## 8. Machine-Learning Pipeline (verification CNN)
+
+### 8.1 Key rule: train on exactly what the board sees
+Training images go through the **same chain** as live photos:
+1. **JPEG → Y channel → 160×120:** `tools/shrink.py` copies the M4 shrink exactly. It decodes
+   luma only (Pillow `draft('L')`), uses the same 4:3 crop, and the same area averaging.
+2. **160×120 → 64×64 face crop:** `vision_cli`, the Mac build of the **same C vision code**
+   that runs on the M7.
+
+### 8.2 Data
+| Class | Source | Target count |
+|-------|--------|--------------|
+| `me` (1) | Photos from **`take_pic.py`** over 10–15 sessions (different days, lighting, angles, glasses). | 300–500 |
+| `not_me` (0) | Public face dataset (e.g. LFW) + classmates (with permission) | 1 000+ |
+
+Augmentation: brightness/contrast, ±10° rotation, small shifts, horizontal flip.
+
+### 8.3 Model (TensorFlow/Keras → int8 TFLite)
+```
+Input 64x64x1
+Conv 3x3, 8,  stride 2 → ReLU        32x32x8
+DWConv 3x3 + Conv 1x1, 16, stride 2  16x16x16
+DWConv 3x3 + Conv 1x1, 32, stride 2   8x8x32
+DWConv 3x3 + Conv 1x1, 64, stride 2   4x4x64
+GlobalAvgPool → Dense 1 → Sigmoid
+```
+About 10–20 k parameters, full-integer int8 quantization.
+
+### 8.4 Deployment
+- Import the `.tflite` into **X-CUBE-AI** in STM32CubeIDE for the **CM7 project only**.
+- **Golden tests:** (1) a JPEG + the expected 160×120 output from `shrink.py`, compared using
+  the board's `DUMP` command; (2) a 160×120 image + expected box and score, checked by the
+  M7 SELF_TEST.
+
+### 8.5 Decision rule
+Per photo: `yes` if a face is found **and** score ≥ threshold (tuned on validation data).
+Session: **MATCH if ≥ 4 of 6.**
+
+---
+
+## 9. Project Layout
+
+```
+course proj/
+├── DESIGN.md
+├── firmware/                          # STM32CubeIDE dual-core project (H755ZI-Q)
+│   ├── Common/
+│   │   ├── shared.h                   # memory map, shared structs, HSEM IDs
+│   │   └── vision/                    # portable C99 (also builds on the Mac)
+│   │       ├── equalize.c  integral.c  haar_detect.c  resize.c
+│   │       └── cascade_frontalface.c  # generated tables
+│   ├── CM4/Core/Src/
+│   │   ├── main.c  evq.c              # event loop + ISR-safe queue
+│   │   ├── session_fsm.c              # FSM-1
+│   │   ├── parser_fsm.c               # FSM-2
+│   │   ├── photo_rx_fsm.c             # FSM-3 (codec callbacks + chunk handling)
+│   │   ├── shrink.c                   # Y-block walk + area averaging
+│   │   ├── button_fsm.c  led_fsm.c    # FSM-4, FSM-5
+│   └── CM7/Core/Src/
+│       ├── main.c                     # FSM-6
+│       ├── pipeline.c                 # FSM-7
+│       └── X-CUBE-AI/App/             # generated network files
+├── tools/
+│   ├── shrink.py                      # Python copy of the M4 shrink (for training + tests)
+│   ├── cascade_to_c.py                # OpenCV XML → C arrays
+│   └── vision_cli/                    # Mac build of Common/vision + tests vs OpenCV
+├── host/
+│   ├── take_pic.py                    # FSM-8: webcam capture → JPEG → sender
+│   ├── protocol.py                    # frame builder, CRC, reply parser
+│   ├── dump_slot.py                   # debug: read back a 160×120 slot and show it
+│   └── captures/                      # saved JPEG photos
+└── ml/
+    ├── make_crops.py                  # shrink.py + vision_cli over all frames
+    ├── train.py
+    ├── export_tflite.py               # int8 quantization + golden vectors
+    └── data/{me,not_me}/
+```
+
+---
+
+## 10. Implementation Milestones
+
+| # | Milestone | Done when |
+|---|-----------|-----------|
+| M1 | Dual-core bring-up | M4 blinks green and M7 blinks yellow (temporary) |
+| M2 | HSEM ping-pong | M7 rings HSEM every 1 s, M4 toggles an LED each time |
+| M3 | Serial PING | `take_pic.py --ping` gets `PONG`. Button sends `ARMED`. |
+| M4 | Chunked transfer | A `take_pic.py` JPEG is sent in chunks. The board's whole-file CRC matches the Mac's. (No decoding yet.) |
+| M5 | JPEG decode + shrink | Board decodes and shrinks one photo. `dump_slot.py` shows it, and it matches `shrink.py` (mean abs. difference ≤ 2 grey levels). |
+| M6 | Full 6-photo session | 6 SPACE presses in `take_pic.py` → 6 slots filled → M7 prints a checksum of each slot |
+| M7 | Vision lib on Mac | `vision_cli` boxes match OpenCV `detectMultiScale` (IoU ≥ 0.7) on 50 images |
+| M8 | Detector on M7 | Board boxes = Mac boxes (±1 px). DETECT time measured. |
+| M9 | Classifier trained | ≥ 95 % validation accuracy, confusion matrix recorded |
+| M10 | Classifier on M7 | X-CUBE-AI golden test passes. CLASSIFY time measured. |
+| M11 | Integration | Green blink for the user, red for others / no face |
+| M12 | Evaluation | Section 11 table completed for the report |
+
+---
+
+## 11. Test & Evaluation Plan
+
+| Test | Method | Pass criterion |
+|------|--------|----------------|
+| Chunk CRC error | Mac flips 1 byte in a chunk | `NAK k i CRC`, resend succeeds, photo decodes correctly |
+| Lost OK | Mac ignores one `OK` and resends that chunk | Board re-sends `OK`, does not feed it twice, photo still correct |
+| Lost ACK | Mac resends PHOTO_START for a stored slot | Board re-ACKs, slot count unchanged |
+| Truncated file | Mac sends END early | `NAK k - FILECRC`, whole-photo retry succeeds |
+| Progressive JPEG | Send a progressive JPEG | `NAK k - FORMAT` (Mac also warns before sending) |
+| Oversized photo | Send a 4000×3000 JPEG | `NAK k - TOO_LARGE` |
+| Shrink accuracy | Same JPEG through board (`DUMP`) and `shrink.py` | Mean abs. difference ≤ 2 grey levels |
+| Cancel | Press B1 mid-photo | Codec aborted, `CANCELLED`, back to IDLE |
+| Timeout | Arm, send nothing | `ERR TIMEOUT` after 60 s |
+| Busy guard | Send a photo during processing | `NAK BUSY`, slots untouched |
+| No face | 6 photos of an empty wall | 6 × `FACE k NONE`, `NO_MATCH 0/6`, red blink |
+| Transfer time | Mac timestamps START → ACK | ≤ 5 s per ~300 KB photo |
+| Decode overhead | DWT: last chunk → ACK | ≤ 100 ms |
+| M7 latency | DWT per stage | Detect + classify ≤ 150 ms per photo |
+| End-to-end accuracy | 20 sessions of the user + 20 of others | Report TPR / FPR |
+
+---
+
+## 12. Assumptions, Risks & Stretch Goals
+
+**Assumptions**
+1. `take_pic.py` saves **baseline JPEG** files. **Confirmed 2026-11-07** on real photos:
+   JFIF, SOF0 (baseline), 1920×1080, 8-bit YCbCr 4:2:0, about 230–245 KB at quality 90.
+2. **"Location"** = slot index 0–5.
+3. The Mac does **no** image processing. Decoding, grayscale, shrinking, detection and
+   recognition all run on the board.
+4. Faces are frontal, 40–80 cm from the camera, in normal indoor light.
+
+**Risks**
+| Risk | Mitigation |
+|------|-----------|
+| Mac script blocked from the camera | Allow Terminal or VS Code under *Privacy & Security → Camera*. `--files` fallback sends existing JPEGs. |
+| Large EXIF/metadata blocks confuse the codec | M4 skips APPn segments (`FF E1`…`FF EF`) by their length field before feeding the codec |
+| Photos bigger than 2400×1800 | Switch accumulators to u32 sum + u16 count (115 KB, placed in AXI SRAM) |
+| Transfer too slow | Try 2 Mbaud. Stretch: USB OTG FS on the board's user USB port. |
+| Haar detection too slow | Larger minimum face, bigger step, LBP cascade |
+| Training ≠ deployment crops | `shrink.py` + `vision_cli` copy the board exactly, checked with golden tests |
+| CNN accuracy | More varied `me` data. The 4-of-6 vote absorbs a bad photo. |
+
+**Stretch goals**
+- **MDMA** feeds and drains the JPEG codec, so the M4 does even less copying.
+- **Pipelining:** the M7 analyses photo k while the M4 receives photo k+1.
+- **On-board camera** (OV7670/OV2640 on the **DCMI** interface) for a fully standalone device.
+- CNN face detector (ST Model Zoo) compared against Viola-Jones.

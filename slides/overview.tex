@@ -1,0 +1,232 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,shapes.multipart}
+
+% ---------- look & feel (matches the course slide style) ----------
+\setbeamertemplate{navigation symbols}{}
+\definecolor{navy}{HTML}{1F3864}
+\definecolor{cM7}{HTML}{C6E0B4}   % green  : Cortex-M7 side
+\definecolor{cM4}{HTML}{F8CBAD}   % orange : Cortex-M4 side
+\definecolor{cHW}{HTML}{D9C3E9}   % purple : hardware peripherals
+\definecolor{cMem}{HTML}{FFE699}  % yellow : shared between cores
+\definecolor{cMac}{HTML}{BDD7EE}  % blue   : outside the chip
+\definecolor{kRed}{HTML}{E0533D}
+\definecolor{kGreen}{HTML}{4CAF50}
+\definecolor{kBlue}{HTML}{2E75D6}
+
+\setbeamercolor{frametitle}{fg=navy}
+\setbeamerfont{frametitle}{series=\bfseries,size=\Large}
+\setbeamertemplate{frametitle}{%
+  \vspace*{0.7em}%
+  {\usebeamerfont{frametitle}\usebeamercolor[fg]{frametitle}\insertframetitle}\par
+  \vspace*{0.15em}{\color{navy}\rule{\textwidth}{0.6pt}}\vspace*{-0.4em}}
+\setbeamertemplate{itemize items}{--}
+\setbeamercolor{itemize item}{fg=black}
+\setbeamercolor{itemize subitem}{fg=black}
+\setbeamertemplate{footline}{%
+  \hfill{\color{gray}\scriptsize Face Verification on STM32H755 \quad \insertframenumber/\inserttotalframenumber}%
+  \hspace*{1em}\vspace*{0.5em}}
+
+\tikzset{
+  box/.style  = {draw, rounded corners=3pt, align=center, font=\scriptsize,
+                 inner sep=3pt, minimum height=0.95cm},
+  arr/.style  = {-{Latex[length=2mm]}, thick},
+  arr2/.style = {{Latex[length=2mm]}-{Latex[length=2mm]}, thick},
+  lab/.style  = {font=\tiny, text=black!70, align=center},
+  stepnum/.style = {circle, fill=navy, text=white, font=\tiny\bfseries, inner sep=1pt, minimum size=3.5mm},
+  st/.style   = {draw, rounded corners=7pt, fill=cM4, font=\scriptsize\bfseries,
+                 minimum width=1.9cm, minimum height=0.7cm},
+}
+
+\begin{document}
+
+% =====================================================================
+\begin{frame}{System Overview}
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  % ---- top row: Mac -> board ----
+  \node[box, fill=cMac, text width=2.3cm] (pb) at (0,3.2)    {\textbf{Mac webcam}\\SPACE $\Rightarrow$ photo.jpg\\(1920$\times$1080)};
+  \node[box, fill=cMac, text width=2.3cm] (py) at (3.8,3.2)  {\textbf{Python script}\\sends JPEG \emph{unchanged}\\in 4 KB chunks + CRC};
+  \node[box, fill=black!8, text width=2.3cm] (sl) at (7.6,3.2) {\textbf{ST-LINK}\\USB $\leftrightarrow$ UART\\(on the Nucleo)};
+  \node[box, fill=cM4, text width=2.3cm] (rx) at (11.4,3.2)  {\textbf{Cortex-M4}\\USART3 + DMA\\checks CRC};
+
+  % ---- bottom row: on-chip processing (right to left) ----
+  \node[box, fill=cHW, text width=2.2cm] (jp) at (11.4,0.9)  {\textbf{JPEG codec}\\(hardware)\\decompress};
+  \node[box, fill=cM4, text width=2.2cm] (sh) at (8.55,0.9)  {\textbf{Cortex-M4}\\keep Y (gray)\\shrink $\to$ 160$\times$120};
+  \node[box, fill=cMem, text width=2.2cm] (mem) at (5.7,0.9) {\textbf{SRAM1}\\6 slots\\(115 KB)};
+  \node[box, fill=cM7, text width=2.2cm] (m7) at (2.85,0.9)  {\textbf{Cortex-M7}\\find face (Haar)\\+ int8 CNN, vote};
+  \node[box, fill=cM4, text width=2.2cm] (led) at (0,0.9)    {\textbf{M4 $\to$ LEDs}\\\textcolor{kGreen!80!black}{\textbf{green}} = match\\\textcolor{kRed}{\textbf{red}} = no match};
+
+  \draw[arr] (pb) -- (py);
+  \draw[arr] (py) -- (sl);
+  \draw[arr] (sl) -- (rx);
+  \draw[arr] (rx) -- (jp);
+  \draw[arr] (jp) -- (sh);
+  \draw[arr] (sh) -- (mem);
+  \draw[arr] (mem) -- (m7);
+  \draw[arr] (m7) -- (led);
+  \draw[arr, dashed, black!60] (rx.north) to[bend right=18]
+        node[lab, above]{OK / ACK / RESULT back to the Mac} (py.north);
+
+  % step numbers
+  \foreach \n/\k in {pb/1,py/2,sl/3,rx/4,jp/5,sh/6,mem/7,m7/8,led/9}
+    \node[stepnum] at (\n.north west) {\k};
+\end{tikzpicture}
+
+\vspace{0.6em}
+\small \texttt{take\_pic.py} only takes the photo and sends it --- \textbf{no} image processing on the Mac.\\
+Every step after that runs on the STM32H755.
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Hardware Blocks}
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm, scale=0.95, every node/.style={transform shape}]
+  % chip outline
+  \draw[navy, thick, rounded corners=6pt] (0,0.25) rectangle (11.3,5.75);
+  \node[anchor=north west, font=\scriptsize\bfseries, text=navy] at (0.1,5.72) {STM32H755ZI};
+
+  % cores
+  \node[box, fill=cM7, text width=3.3cm] (m7) at (2.0,4.75)   {\textbf{Cortex-M7} @ 480 MHz\\FPU + cache\\face detection + CNN};
+  \node[box, fill=cMem, text width=1.6cm] (hs) at (5.55,4.75) {\textbf{HSEM}\\doorbell};
+  \node[box, fill=cM4, text width=3.3cm] (m4) at (9.05,4.75)  {\textbf{Cortex-M4} @ 240 MHz\\I/O, protocol,\\decode + shrink};
+
+  % M7 memories
+  \node[box, fill=cM7, text width=3.3cm] (dt) at (2.0,3.3)  {\textbf{DTCM} 128 KB\\CNN activations};
+  \node[box, fill=cM7, text width=3.3cm] (ax) at (2.0,2.1)  {\textbf{AXI SRAM} 512 KB\\vision buffers ($\sim$183 KB)};
+  \node[box, fill=cM7, text width=3.3cm] (f1) at (2.0,0.9)  {\textbf{Flash bank 1}\\M7 code, Haar cascade, CNN};
+
+  % shared memories
+  \node[box, fill=cMem, text width=1.9cm] (s1) at (5.55,3.3) {\textbf{SRAM1}\\6 photo slots};
+  \node[box, fill=cMem, text width=1.9cm] (s4) at (5.55,2.1) {\textbf{SRAM4}\\mailbox};
+
+  % M4 side
+  \node[box, fill=cHW, text width=1.8cm] (jp) at (7.95,3.3)  {\textbf{JPEG codec}\\HW decompress};
+  \node[box, fill=cHW, text width=1.8cm] (ua) at (10.15,3.3) {\textbf{USART3}\\+ DMA1};
+  \node[box, fill=cHW, text width=1.8cm] (cr) at (7.95,2.1)  {\textbf{CRC unit}\\CRC-32};
+  \node[box, fill=cHW, text width=1.8cm] (gp) at (10.15,2.1) {\textbf{GPIO}\\LD1--3, button};
+  \node[box, fill=cM4, text width=1.8cm] (f2) at (7.95,0.9)  {\textbf{Flash bank 2}\\M4 code};
+  \node[box, fill=cM4, text width=1.8cm] (s2) at (10.15,0.9) {\textbf{SRAM2/3}\\M4 buffers};
+
+  % outside the chip
+  \node[box, fill=cMac, text width=1.5cm] (mac) at (12.75,4.75) {\textbf{MacBook}\\webcam +\\Python};
+  \node[box, fill=black!8, text width=1.5cm] (stl) at (12.75,3.3) {\textbf{ST-LINK}\\USB$\leftrightarrow$UART};
+
+  % links
+  \draw[arr2] (m7) -- (hs);
+  \draw[arr2] (hs) -- (m4);
+  \draw[arr] (m4.south west) -- node[lab, fill=white, inner sep=1pt]{write} (s1.north east);
+  \draw[arr] (s1.north west) -- node[lab, fill=white, inner sep=1pt]{read} (m7.south east);
+  \draw[arr2] (mac) -- node[lab, right]{USB} (stl);
+  \draw[arr2] (stl) -- node[lab, above, xshift=3mm]{PD8/9} (ua);
+
+  % legend
+  \foreach \c/\t [count=\i] in {cM7/M7 side, cM4/M4 side, cHW/peripherals (M4 controls), cMem/shared by both cores, cMac/outside the chip}
+    \node[anchor=west, font=\tiny] at ({(\i-1)*2.55}, -0.15)
+      {\tikz\fill[\c, draw=black!50] (0,0) rectangle (0.25,0.18); \ \t};
+\end{tikzpicture}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Image Processing Pipeline}
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+  % ---- lane 1: M4 + JPEG codec ----
+  \node[anchor=west, font=\small] at (-1.15,4.05)
+     {\textcolor{kRed}{\textbf{Cortex-M4 + JPEG codec}} --- while each photo arrives};
+  \node[box, fill=cMac, text width=2.2cm] (a1) at (0,3.0)    {\textbf{JPEG file}\\1920$\times$1080\\$\sim$240 KB\\in 4 KB chunks};
+  \node[box, fill=cHW,  text width=2.2cm] (a2) at (2.8,3.0)  {\textbf{JPEG codec}\\Huffman $\to$ dequant\\$\to$ inverse DCT};
+  \node[box, fill=cM4,  text width=2.2cm] (a3) at (5.6,3.0)  {\textbf{Pixel blocks}\\full size, YCbCr\\keep \textbf{Y} only};
+  \node[box, fill=cM4,  text width=2.2cm] (a4) at (8.4,3.0)  {\textbf{4:3 centre crop}\\1440$\times$1080};
+  \node[box, fill=cMem, text width=2.2cm] (a5) at (11.2,3.0) {\textbf{9$\times$9 average}\\160$\times$120 gray\\19 KB $\to$ slot $k$};
+  \foreach \u/\v in {a1/a2,a2/a3,a3/a4,a4/a5} \draw[arr] (\u) -- (\v);
+
+  % hand-over
+  \draw[arr] (a5.south) -- ++(0,-0.4) -| node[lab, pos=0.1, below]{after 6 photos: HSEM doorbell to the M7} ($(0,1.55)$);
+
+  % ---- lane 2: M7 ----
+  \node[anchor=west, font=\small] at (0.2,1.75)
+     {\textcolor{kGreen!80!black}{\textbf{Cortex-M7}} --- for each of the 6 images};
+  \node[box, fill=cM7, text width=1.75cm] (b1) at (0,0.9)     {\textbf{Equalise}\\histogram};
+  \node[box, fill=cM7, text width=1.75cm] (b2) at (2.25,0.9)  {\textbf{Integral}\\\textbf{image}\\ii, ii$^2$};
+  \node[box, fill=cM7, text width=1.75cm] (b3) at (4.5,0.9)   {\textbf{Haar cascade}\\Viola--Jones\\detect face};
+  \node[box, fill=cM7, text width=1.75cm] (b4) at (6.75,0.9)  {\textbf{Crop +}\\\textbf{resize}\\64$\times$64};
+  \node[box, fill=cM7, text width=1.75cm] (b5) at (9.0,0.9)   {\textbf{int8 CNN}\\me / not me};
+  \node[box, fill=cMem, text width=1.75cm] (b6) at (11.25,0.9){\textbf{Vote}\\$\geq$ 4 of 6\\$\Rightarrow$ MATCH};
+  \foreach \u/\v in {b1/b2,b2/b3,b3/b4,b4/b5,b5/b6} \draw[arr] (\u) -- (\v);
+
+  \foreach \n/\t in {b1/{$<$1 ms},b2/{$<$1 ms},b3/{10--80 ms},b4/{$<$1 ms},b5/{2--10 ms}}
+    \node[lab] at ($(\n.south)+(0,-0.2)$) {\t};
+  \node[lab, anchor=east] at (12.3,-0.15) {(estimated times, to be measured)};
+\end{tikzpicture}
+
+\vspace{0.4em}
+\begin{itemize}\small
+  \item \textcolor{kBlue}{\textbf{Key idea}}: the 2 MB photo is \emph{never} stored whole --- pixel blocks are averaged into the 160$\times$120 image as chunks arrive.
+\end{itemize}
+\end{frame}
+
+% =====================================================================
+\begin{frame}{Control Logic \& Key Features}
+\begin{columns}[T]
+\column{0.52\textwidth}
+\centering
+{\small\textbf{Whole-system state machine (both cores)}}\\[0.2em]
+\begin{tikzpicture}[x=1cm,y=1cm, scale=0.88, every node/.style={transform shape},
+    ss/.style={draw=black!60, rectangle split, rectangle split parts=3,
+               text width=2.75cm, align=center, font=\tiny, inner sep=2pt},
+    m4on/.style={rectangle split part fill={navy!12,cM4,black!6}},
+    m7on/.style={rectangle split part fill={navy!12,black!6,cM7}},
+    idle/.style={rectangle split part fill={navy!12,black!6,black!6}}]
+
+  \node[ss, m4on] (idle) at (0,2.3)
+    {\textbf{\scriptsize IDLE}\nodepart{two}M4: wait for button\\(yellow heartbeat)\nodepart{three}M7: asleep};
+  \node[ss, m4on] (arm) at (3.9,2.3)
+    {\textbf{\scriptsize ARMED} = accepting photos\nodepart{two}M4: Mac sends photo $k$ $\to$\\JPEG codec $\to$ shrink $\to$ slot $k$\nodepart{three}M7: asleep};
+  \node[ss, m7on] (proc) at (3.9,0)
+    {\textbf{\scriptsize PROCESSING}\nodepart{two}M4: wait (fast yellow blink)\nodepart{three}M7: 6$\times$ find face + CNN,\\then vote ($\geq$ 4 of 6)};
+  \node[ss, m4on] (show) at (0,0)
+    {\textbf{\scriptsize RESULT}\nodepart{two}M4: \textcolor{kGreen!70!black}{\textbf{green}} / \textcolor{kRed}{\textbf{red}} blink 5 s,\\send RESULT to the Mac\nodepart{three}M7: asleep};
+  \node[draw=black!60, fill=kRed!30, font=\tiny, align=center, inner sep=3pt] (err) at (3.9,-1.6)
+    {\textbf{\scriptsize ERROR}\\red + yellow LEDs on};
+
+  % main loop
+  \draw[arr] ($(idle.north)+(0,0.6)$) node[lab, above]{power on: M7 ready (HSEM 0)} -- (idle.north);
+  \draw[arr] ([yshift=4pt]idle.east) -- node[lab, above]{button} ([yshift=4pt]arm.west);
+  \draw[arr, black!60] ([yshift=-6pt]arm.west) -- node[lab, below]{cancel} ([yshift=-6pt]idle.east);
+  \draw[arr] ([xshift=-5mm]arm.north) to[out=120,in=60,looseness=2.2]
+        node[lab, above]{photo $k$ stored: ACK $k$, next $k$} ([xshift=5mm]arm.north);
+  \draw[arr] (arm.south) -- node[lab, left, align=right]{6th photo stored\\HSEM 1: M7 ``go''} (proc.north);
+  \draw[arr] (proc.west) -- node[lab, above]{HSEM 2}node[lab, below]{result} (show.east);
+  \draw[arr] (show.north) -- node[lab, right]{after 5 s} (idle.south);
+
+  % error paths
+  \draw[arr, black!60] (proc.south) -- node[lab, right]{M7 silent 5 s} (err.north);
+  \draw[arr, black!60] (arm.east) -- ++(0.3,0) |- node[lab, pos=0.25, right, align=left]{no photo\\60 s} (err.east);
+  \draw[arr, black!60] (err.west) -| node[lab, pos=0.25, below]{after 3 s} ($(idle.west)+(-0.3,0)$) -- (idle.west);
+\end{tikzpicture}
+
+{\tiny Row colour: \colorbox{cM4}{M4 working} \colorbox{cM7}{M7 working} \colorbox{black!6}{waiting / asleep}\par}
+
+\column{0.46\textwidth}
+\vspace*{-0.6em}
+\begin{itemize}\small\setlength{\itemsep}{1pt}
+  \item \textcolor{kRed}{\textbf{Dual-core split}}: M4 = I/O + decode, M7 = vision + AI
+  \begin{itemize}\footnotesize
+    \item shared SRAM + HSEM doorbells, MPU keeps caches correct
+  \end{itemize}
+  \item \textcolor{kGreen!80!black}{\textbf{Hardware JPEG decode}}, streamed chunk by chunk
+  \item \textcolor{kBlue}{\textbf{Custom protocol}} over USB serial
+  \begin{itemize}\footnotesize
+    \item START / 4 KB CHUNK + CRC-32 / END
+    \item OK / ACK / NAK, retries, duplicate-safe
+  \end{itemize}
+  \item \textbf{Computer vision on the MCU}: equalisation, integral image, Viola--Jones
+  \item \textbf{int8 CNN} (X-CUBE-AI) + 4-of-6 vote
+  \item \textbf{Bare-metal, event-driven}, no RTOS, no \texttt{malloc}
+  \item \textbf{RAM} $\approx$ 450 KB of $\sim$1 MB used
+\end{itemize}
+\end{columns}
+\end{frame}
+
+\end{document}

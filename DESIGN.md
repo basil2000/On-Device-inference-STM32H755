@@ -183,6 +183,7 @@ cannot change a 4-of-6 vote.
 | HSEM | IDs 0, 1, 2 | Both | Inter-core signalling |
 | FPU | — | M7 | Detector thresholds, resize |
 | DWT cycle counter | — | Both | Timing each stage |
+| SRAM1 / SRAM2 / SRAM3 / SRAM4 | D2 / D3 | see 5.1 | Image slots / M4 private / codec output / mailbox |
 
 ---
 
@@ -231,7 +232,7 @@ The M7 has a D-cache and the M4 does not.
 - Before reading a slot, the M7 calls `SCB_InvalidateDCache_by_Addr()` on it.
 - Both cores put a `__DMB()` between writing data and raising an HSEM notification.
 
-### 5.4 Shared structures (`Common/shared.h`)
+### 5.4 Shared structures (`firmware/Common/Inc/shared.h`)
 
 ```c
 #define FRAME_W        160
@@ -251,8 +252,9 @@ typedef enum { DEC_NONE = 0, DEC_MATCH, DEC_NO_MATCH } decision_t;
 
 typedef struct { uint8_t found, x, y, w, h; } face_box_t;   /* 160x120 coords */
 
-/* SRAM1 0x3000_0000 */
+/* SRAM1 0x3000_0000 (not used by the M4 linker script; see 5.1) */
 typedef struct { uint8_t px[NUM_SLOTS][FRAME_BYTES]; } frame_store_t;
+#define FRAME_STORE  ((frame_store_t *) 0x30000000UL)
 
 /* SRAM4 0x3800_0000, non-cacheable on M7 */
 typedef struct {
@@ -268,7 +270,10 @@ typedef struct {
     volatile int8_t       score_q[NUM_SLOTS];
     volatile uint32_t     detect_cycles[NUM_SLOTS];
     volatile uint32_t     classify_cycles[NUM_SLOTS];
+    /* bring-up diagnostics of the HSEM ping-pong test (M2), read with the debugger */
+    volatile uint32_t     ping_count, pong_count, pong_seen;
 } shared_ctrl_t;
+#define SHARED_CTRL  ((shared_ctrl_t *) 0x38000000UL)   /* the M7 clears it before waking the M4 */
 ```
 
 ### 5.5 Inter-core signalling (HSEM)
@@ -347,6 +352,16 @@ it to the FSMs.
 ```
 ISRs → event queue → dispatcher → { Session, Parser, Photo-RX/Decode, Button, LED }
 ```
+
+M4 interrupt priorities (NVIC2, 4 bits pre-emption, lower = more urgent). Every handler only
+pushes an event, so they rarely compete; the data path still comes first:
+
+| Priority | Interrupts | Why |
+|---|---|---|
+| 0 | SysTick | HAL time base (`HAL_GetTick`) |
+| 1 | DMA1 Stream 0, USART3 | serial receive: errors must restart reception quickly |
+| 2 | HSEM2, JPEG | messages from the M7; codec FIFO handling |
+| 3 | EXTI15_10 (button) | a person is the slowest source |
 
 | FSM | Core | Purpose |
 |-----|------|---------|
@@ -463,7 +478,7 @@ one while the M4 shrinks the other.
 ```mermaid
 stateDiagram-v2
     [*] --> NO_PHOTO
-    NO_PHOTO --> WAIT_INFO : START [slot==n, size ok] / clear accumulators, start codec, send START_OK
+    NO_PHOTO --> WAIT_INFO : START [slot==n, size ok] / reset file CRC, send START_OK (codec starts with chunk 0)
     NO_PHOTO --> NO_PHOTO : START [slot<n] / resend ACK (already stored)
     NO_PHOTO --> NO_PHOTO : START [slot>n] / NAK SEQ
     WAIT_INFO --> WAIT_INFO : CHUNK [seq ok] / feed codec, send OK
@@ -483,7 +498,7 @@ stateDiagram-v2
 
 | # | Current | Event | Guard | Action | Next |
 |---|---------|-------|-------|--------|------|
-| 1 | NO_PHOTO | START | slot == n, size ≤ 4 MB | zero accumulators, `HAL_JPEG_Decode_IT()` (input paused), expected_seq = 0, running file CRC reset, send `START_OK n` | WAIT_INFO |
+| 1 | NO_PHOTO | START | slot == n, size ≤ 4 MB | expected_seq = 0, running file CRC reset, send `START_OK n`. The codec is started by chunk 0 (`HAL_JPEG_Decode_IT()` needs input data); accumulators are cleared on EV_JPEG_INFO | WAIT_INFO |
 | 2 | NO_PHOTO | START | slot < n | send `ACK slot …` again | NO_PHOTO |
 | 3 | WAIT_INFO / DECODING | CHUNK | seq == expected | update file CRC, give chunk to codec (resume input), expected++, send `OK` once a chunk buffer is free | same |
 | 4 | WAIT_INFO / DECODING | CHUNK | seq == expected − 1 | send `OK` only (duplicate) | same |
@@ -494,6 +509,7 @@ stateDiagram-v2
 | 9 | DECODING | END | file CRC matches | — | DRAINING |
 | 10 | DECODING | END / EV_JPEG_ERR / gap | CRC mismatch, error, or 10 s | reason = `FILECRC` / `JPEG` / `TIMEOUT` | FAILED |
 | 11 | DRAINING | EV_JPEG_DONE | — | — | FINALIZE |
+| 11b | DRAINING | EV_TICK | > 3 s after END | reason = `JPEG` (all data in, codec never finished) | FAILED |
 | 12 | FINALIZE | (entry) | — | `slot[y][x] = sum / count` for all 19 200 pixels, send `ACK n WxH`, emit EV_PHOTO_OK | NO_PHOTO |
 | 13 | FAILED | (entry) | — | `HAL_JPEG_Abort()`, send `NAK n - <reason>`, emit EV_PHOTO_FAIL | NO_PHOTO |
 
@@ -778,17 +794,21 @@ course proj/
 ├── DESIGN.md
 ├── firmware/                          # STM32CubeIDE dual-core project (H755ZI-Q)
 │   ├── Common/
-│   │   ├── shared.h                   # memory map, shared structs, HSEM IDs
+│   │   ├── Inc/shared.h               # memory map, shared structs, HSEM IDs
 │   │   └── vision/                    # portable C99 (also builds on the Mac)
 │   │       ├── equalize.c  integral.c  haar_detect.c  resize.c
 │   │       └── cascade_frontalface.c  # generated tables
+│   ├── CM4/STM32H755ZITX_FLASH.ld     # M4 RAM = SRAM2 only, .sram3 = codec output (5.1)
 │   ├── CM4/Core/Src/
 │   │   ├── main.c  evq.c              # event loop + ISR-safe queue
+│   │   ├── serial.c                   # USART3: 16 KB circular DMA ring, line output
+│   │   ├── crc32.c                    # hardware CRC-32 = zlib.crc32 (+ continue)
 │   │   ├── session_fsm.c              # FSM-1
 │   │   ├── parser_fsm.c               # FSM-2
 │   │   ├── photo_rx_fsm.c             # FSM-3 (codec callbacks + chunk handling)
 │   │   ├── shrink.c                   # Y-block walk + area averaging
 │   │   ├── button_fsm.c  led_fsm.c    # FSM-4, FSM-5
+│   │   └── (Inc/diag.h)               # g_diag counters, read with the debugger
 │   └── CM7/Core/Src/
 │       ├── main.c                     # FSM-6
 │       ├── pipeline.c                 # FSM-7
@@ -801,7 +821,8 @@ course proj/
 │   ├── take_pic.py                    # FSM-8: webcam capture → JPEG → sender
 │   ├── protocol.py                    # frame builder, CRC, reply parser
 │   ├── dump_slot.py                   # debug: read back a 160×120 slot and show it
-│   └── captures/                      # saved JPEG photos
+│   └── captures/                      # session_<time>/ photos (deleted after a session unless
+│                                      #   --keep), testset/, slot PNGs; all git-ignored
 └── ml/
     ├── make_crops.py                  # shrink.py + vision_cli over all frames
     ├── train.py

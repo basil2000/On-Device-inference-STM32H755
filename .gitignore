@@ -30,3 +30,6 @@ slides/*.toc
 slides/*.synctex.gz
 slides/*.fls
 slides/*.fdb_latexmk
+
+# STM32CubeIDE macOS marker file
+firmware/.osx.project

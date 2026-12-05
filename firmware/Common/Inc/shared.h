@@ -1,0 +1,76 @@
+/**
+  ******************************************************************************
+  * @file    shared.h
+  * @brief   Definitions shared by the Cortex-M7 and Cortex-M4 projects:
+  *          HSEM IDs, shared data types, and the shared control block in SRAM4.
+  *          Follows DESIGN.md section 5.4.
+  ******************************************************************************
+  */
+#ifndef SHARED_H
+#define SHARED_H
+
+#include <stdint.h>
+
+/* ---------------------------------------------------------------------------
+ * Image / vision constants (DESIGN.md 5.4)
+ * ------------------------------------------------------------------------- */
+#define FRAME_W        160
+#define FRAME_H        120
+#define FRAME_BYTES    (FRAME_W * FRAME_H)    /* 19200 */
+#define NUM_SLOTS      6
+#define CROP_SIZE      64
+#define VOTE_THRESHOLD 4
+#define CHUNK_MAX      4096
+
+/* ---------------------------------------------------------------------------
+ * Hardware semaphore (HSEM) IDs used as doorbells between the cores.
+ * The data always lives in shared memory; the HSEM only says "go look".
+ * ------------------------------------------------------------------------- */
+#define HSEM_CM7_READY  0U   /* M7 -> M4 (also used by the CubeMX boot sync) */
+#define HSEM_JOB        1U   /* M4 -> M7 */
+#define HSEM_RESULT     2U   /* M7 -> M4 */
+
+/* ---------------------------------------------------------------------------
+ * Shared types
+ * ------------------------------------------------------------------------- */
+typedef enum { JOB_NONE = 0, JOB_PENDING, JOB_RUNNING, JOB_DONE, JOB_ERROR } job_status_t;
+typedef enum { DEC_NONE = 0, DEC_MATCH, DEC_NO_MATCH } decision_t;
+
+typedef struct { uint8_t found, x, y, w, h; } face_box_t;   /* 160x120 coords */
+
+/* SRAM1 0x3000_0000. NOTE: not placed yet - the Cortex-M4 linker script
+ * currently uses all of SRAM1-3 for its own RAM, so this region must be
+ * reserved in the linker scripts before the image slots are used. */
+typedef struct { uint8_t px[NUM_SLOTS][FRAME_BYTES]; } frame_store_t;
+
+/* Shared control block (mailbox) in SRAM4 at 0x3800_0000.
+ * Neither core's linker script places anything there, so we use it through
+ * a fixed pointer. It must be non-cacheable on the M7 once the M7's D-cache
+ * is enabled (DESIGN.md 5.3); today the D-cache is still off. */
+#define SHARED_CTRL_ADDR   0x38000000UL
+#define SHARED_MAGIC       0xFACEFACEUL
+
+typedef struct {
+    volatile uint32_t     magic;            /* SHARED_MAGIC once the M7 has initialised it */
+    volatile uint32_t     cm7_ready;
+    volatile uint32_t     job_id;
+    volatile uint8_t      slot_valid_mask;  /* bit i = slot i decoded + stored */
+    volatile uint16_t     src_w[NUM_SLOTS], src_h[NUM_SLOTS];  /* original photo size */
+    volatile job_status_t status;
+    volatile decision_t   decision;
+    volatile uint8_t      yes_votes;
+    volatile face_box_t   box[NUM_SLOTS];
+    volatile int8_t       score_q[NUM_SLOTS];
+    volatile uint32_t     detect_cycles[NUM_SLOTS];
+    volatile uint32_t     classify_cycles[NUM_SLOTS];
+
+    /* Bring-up diagnostics for the HSEM ping-pong test (not in DESIGN.md 5.4).
+     * Readable from the debugger to check that both directions work. */
+    volatile uint32_t     ping_count;       /* M7: pings sent    (M7 -> M4, HSEM_RESULT) */
+    volatile uint32_t     pong_count;       /* M4: pongs sent    (M4 -> M7, HSEM_JOB)    */
+    volatile uint32_t     pong_seen;        /* M7: pongs received in its HSEM interrupt   */
+} shared_ctrl_t;
+
+#define SHARED_CTRL   ((shared_ctrl_t *) SHARED_CTRL_ADDR)
+
+#endif /* SHARED_H */

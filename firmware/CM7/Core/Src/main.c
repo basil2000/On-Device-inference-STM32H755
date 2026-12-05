@@ -18,11 +18,11 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-#include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <string.h>
+#include "../../../Common/Inc/shared.h"   /* firmware/Common/Inc/shared.h */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -102,7 +102,11 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
-
+  /* Initialise the shared control block in SRAM4 while the M4 is still asleep,
+     so the M4 never sees leftover values from before the reset. */
+  memset((void *)SHARED_CTRL, 0, sizeof(shared_ctrl_t));
+  SHARED_CTRL->magic = SHARED_MAGIC;
+  __DMB();   /* make sure these writes reach memory before the M4 is woken */
   /* USER CODE END Init */
 
   /* Configure the system clock */
@@ -132,9 +136,11 @@ Error_Handler();
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
-  MX_GPIO_Init();
   /* USER CODE BEGIN 2 */
-
+  /* Ask the HSEM block to interrupt the M7 whenever the M4 releases HSEM_JOB
+     (the "pong"). */
+  __HAL_HSEM_CLEAR_FLAG(__HAL_HSEM_SEMID_TO_MASK(HSEM_JOB));
+  HAL_HSEM_ActivateNotification(__HAL_HSEM_SEMID_TO_MASK(HSEM_JOB));
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -144,9 +150,17 @@ Error_Handler();
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* Dual-core bring-up test (temporary): M7 blinks the yellow LED (LD2) every 250 ms */
-    HAL_GPIO_TogglePin(LED_YELLOW_GPIO_Port, LED_YELLOW_Pin);
-    HAL_Delay(250);
+    /* HSEM ping-pong test: once a second, count a ping in shared memory and
+       ring the M4's doorbell (take + release HSEM_RESULT). */
+    HAL_Delay(1000);
+
+    SHARED_CTRL->ping_count++;
+    __DMB();   /* the count must be in memory before the M4 is interrupted */
+
+    if (HAL_HSEM_FastTake(HSEM_RESULT) == HAL_OK)
+    {
+      HAL_HSEM_Release(HSEM_RESULT, 0);   /* release -> HSEM2 interrupt on the M4 */
+    }
   }
   /* USER CODE END 3 */
 }
@@ -202,7 +216,22 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
+/**
+  * @brief  Called by HAL_HSEM_IRQHandler (from HSEM1_IRQHandler) when a
+  *         semaphore this core asked to be notified about is released.
+  * @param  SemMask bit n set = semaphore n was released
+  */
+void HAL_HSEM_FreeCallback(uint32_t SemMask)
+{
+  if (SemMask & __HAL_HSEM_SEMID_TO_MASK(HSEM_JOB))
+  {
+    SHARED_CTRL->pong_seen++;   /* the M4 answered our ping */
 
+    /* HAL_HSEM_IRQHandler switched this notification off; switch it back on
+       so the next pong also interrupts us. */
+    HAL_HSEM_ActivateNotification(__HAL_HSEM_SEMID_TO_MASK(HSEM_JOB));
+  }
+}
 /* USER CODE END 4 */
 
 /**

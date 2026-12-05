@@ -23,7 +23,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "../../../Common/Inc/shared.h"   /* firmware/Common/Inc/shared.h */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -56,7 +56,9 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-
+/* Set by the HSEM interrupt when the M7 pings; cleared by the main loop.
+   volatile: changed inside an interrupt, so the loop must re-read it. */
+static volatile uint8_t ping_pending = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -114,7 +116,12 @@ int main(void)
   MX_GPIO_Init();
   MX_USART3_UART_Init();
   /* USER CODE BEGIN 2 */
+  /* Ask the HSEM block to interrupt the M4 whenever the M7 releases
+     HSEM_RESULT (the "ping"). */
+  __HAL_HSEM_CLEAR_FLAG(__HAL_HSEM_SEMID_TO_MASK(HSEM_RESULT));
+  HAL_HSEM_ActivateNotification(__HAL_HSEM_SEMID_TO_MASK(HSEM_RESULT));
 
+  uint32_t last_heartbeat = HAL_GetTick();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -124,15 +131,51 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* Dual-core bring-up test: M4 blinks the green LED (LD1) every 500 ms */
-    HAL_GPIO_TogglePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin);
-    HAL_Delay(500);
+    /* 1) Ping from the M7: toggle yellow, count a pong, ring the M7 back. */
+    if (ping_pending)
+    {
+      ping_pending = 0;
+
+      HAL_GPIO_TogglePin(LED_YELLOW_GPIO_Port, LED_YELLOW_Pin);
+
+      SHARED_CTRL->pong_count++;
+      __DMB();   /* the count must be in memory before the M7 is interrupted */
+
+      if (HAL_HSEM_FastTake(HSEM_JOB) == HAL_OK)
+      {
+        HAL_HSEM_Release(HSEM_JOB, 0);   /* release -> HSEM1 interrupt on the M7 */
+      }
+    }
+
+    /* 2) Heartbeat: green LED toggles every 500 ms without blocking, so the
+          loop keeps checking for pings in between. */
+    if (HAL_GetTick() - last_heartbeat >= 500U)
+    {
+      last_heartbeat += 500U;
+      HAL_GPIO_TogglePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin);
+    }
   }
   /* USER CODE END 3 */
 }
 
 /* USER CODE BEGIN 4 */
+/**
+  * @brief  Called by HAL_HSEM_IRQHandler (from HSEM2_IRQHandler) when a
+  *         semaphore this core asked to be notified about is released.
+  *         Kept short: it only raises a flag for the main loop.
+  * @param  SemMask bit n set = semaphore n was released
+  */
+void HAL_HSEM_FreeCallback(uint32_t SemMask)
+{
+  if (SemMask & __HAL_HSEM_SEMID_TO_MASK(HSEM_RESULT))
+  {
+    ping_pending = 1;
 
+    /* HAL_HSEM_IRQHandler switched this notification off; switch it back on
+       so the next ping also interrupts us. */
+    HAL_HSEM_ActivateNotification(__HAL_HSEM_SEMID_TO_MASK(HSEM_RESULT));
+  }
+}
 /* USER CODE END 4 */
 
 /**

@@ -1,7 +1,7 @@
 # Dual-Core Face Verification on STM32H755 — Design Document
 
 **Course:** ENPM615 — Final Project
-**Board:** NUCLEO-H755ZI-Q (STM32H755ZIT6: Cortex-M7 @ 480 MHz + Cortex-M4 @ 240 MHz)
+**Board:** NUCLEO-H755ZI-Q (STM32H755ZIT6: Cortex-M7 @ 400 MHz + Cortex-M4 @ 200 MHz; see 4.1)
 **Host:** MacBook Pro webcam + Python 3 (OpenCV for capture only, pyserial)
 **Last updated:** 2026-11-07
 
@@ -31,9 +31,9 @@ On the board, all image work happens on-chip:
 
 | Worker | Role | Why |
 |--------|------|-----|
-| **Cortex-M4** (240 MHz) | Input side: serial port, protocol, JPEG decoder control, shrinking, button, LEDs | Handles the steady flow of incoming data and stays responsive |
+| **Cortex-M4** (200 MHz) | Input side: serial port, protocol, JPEG decoder control, shrinking, button, LEDs | Handles the steady flow of incoming data and stays responsive |
 | **JPEG codec** (hardware block) | Decompression only | A dedicated circuit, much faster than doing it in software |
-| **Cortex-M7** (480 MHz, FPU) | Analysis side: face detection + recognition | The fastest core does the heaviest maths, uninterrupted |
+| **Cortex-M7** (400 MHz, FPU) | Analysis side: face detection + recognition | The fastest core does the heaviest maths, uninterrupted |
 
 **Ownership rule:** every peripheral (GPIO, LEDs, button, USART3, JPEG codec) is controlled
 **only by the M4**. The M7 only touches shared memory and the hardware semaphore (HSEM).
@@ -184,6 +184,31 @@ cannot change a 4-of-6 vote.
 | FPU | — | M7 | Detector thresholds, resize |
 | DWT cycle counter | — | Both | Timing each stage |
 | SRAM1 / SRAM2 / SRAM3 / SRAM4 | D2 / D3 | see 5.1 | Image slots / M4 private / codec output / mailbox |
+
+### 4.1 Clocks
+
+The M7 sets the clocks at boot (`SystemClock_Config`, CubeMX) while the M4 waits in STOP.
+
+| Clock | Source | Value |
+|---|---|---|
+| HSE | 8 MHz from the ST-LINK (MCO), **bypass** mode | 8 MHz |
+| PLL1 | HSE ÷ 1 × 100 = 800 MHz VCO; P ÷ 2 | **400 MHz** SYSCLK |
+| Cortex-M7 (D1CPRE ÷ 1) | SYSCLK | **400 MHz** |
+| Cortex-M4, AXI, AHB (HPRE ÷ 2) | | **200 MHz** (also the JPEG codec) |
+| APB1–4 (÷ 2 each) | | 100 MHz (timers 200 MHz) |
+| PLL3 | HSE ÷ 1 × 44.2368 (FRACN 1940) = 353.894 MHz VCO; Q ÷ 12 | **29.4912 MHz** = 921 600 × 32 → USART3, BRR = 32, exact baud |
+| Flash | 2 wait states | |
+
+**Why 400/200 and not 480/240:** the board powers the core with the on-chip **SMPS** (direct
+SMPS supply, the board's wiring). In that supply mode the highest voltage scale **VOS0** is not
+available, so the limit is **VOS1: 400 MHz (M7), 200 MHz (AXI/AHB, M4), 100 MHz (APB)**.
+480 MHz would need the LDO supply, i.e. different solder bridges on the board; a supply
+setting that does not match the board's wiring can leave the chip unbootable, so the supply
+configuration (`PWR_DIRECT_SMPS_SUPPLY`) is never changed.
+
+Measured: a 1920×1080 photo (242 KB) takes 3.0 s end to end, 79 KB/s, close to the link limit
+of 921 600 baud (~92 KB/s raw, ~83 KB/s with stop-and-wait). At 64 MHz it took 6.0 s because
+the M4 could not keep up with the JPEG codec interrupt.
 
 ---
 
@@ -593,7 +618,7 @@ stateDiagram-v2
 
 | # | Current | Event / Condition | Action | Next |
 |---|---------|-------------------|--------|------|
-| 1 | BOOT | reset | 480 MHz clocks, MPU, I/D-cache on, release M4 | INIT |
+| 1 | BOOT | reset | 400 MHz clocks (4.1), MPU, I/D-cache on, release M4 | INIT |
 | 2 | INIT | cascade magic OK, `ai_network_create_and_init()` OK | — | SELF_TEST |
 | 3 | SELF_TEST | golden 160×120 image → expected box (±1 px) and score (±1) | — | READY |
 | 4 | READY | — | `cm7_ready=1`, `__DMB()`, ring HSEM 0, enable notify on HSEM 1 | WAIT_JOB |
@@ -792,6 +817,7 @@ Session: **MATCH if ≥ 4 of 6.**
 ```
 course proj/
 ├── DESIGN.md
+├── README.md                          # how to run it + project-specific CubeMX notes
 ├── firmware/                          # STM32CubeIDE dual-core project (H755ZI-Q)
 │   ├── Common/
 │   │   ├── Inc/shared.h               # memory map, shared structs, HSEM IDs
@@ -821,6 +847,7 @@ course proj/
 │   ├── take_pic.py                    # FSM-8: webcam capture → JPEG → sender
 │   ├── protocol.py                    # frame builder, CRC, reply parser
 │   ├── dump_slot.py                   # debug: read back a 160×120 slot and show it
+│   ├── requirements.txt               # opencv-python, numpy, pyserial
 │   └── captures/                      # session_<time>/ photos (deleted after a session unless
 │                                      #   --keep), testset/, slot PNGs; all git-ignored
 └── ml/

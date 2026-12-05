@@ -1,0 +1,108 @@
+# On-Device Face Verification on a Dual-Core STM32H755
+
+ENPM615 course project. The Mac takes 6 webcam photos and sends them over USB to a
+**NUCLEO-H755ZI-Q** board. The board decodes and shrinks each photo, finds the face and
+decides with a small CNN whether it is the enrolled user: **green LED = match, red = no match**.
+All image processing happens on the microcontroller; the Mac only takes the photos.
+
+- **Cortex-M4 (200 MHz):** serial link, protocol, hardware JPEG decoder, shrinking to 160×120, button, LEDs
+- **Cortex-M7 (400 MHz):** face detection (Viola-Jones) and the int8 CNN *(coming)*
+
+The full specification (requirements, protocol, memory map, state machines, milestones) is
+in **[DESIGN.md](DESIGN.md)**. This README is the practical guide: how to run it, and the
+project-specific settings you need to know before changing the CubeMX project.
+
+## Status
+
+| Step (DESIGN.md §10) | State |
+|---|---|
+| M1 Dual-core bring-up | ✅ both cores boot and run |
+| M2 Inter-core signalling (HSEM) | ✅ M7 ↔ M4 ping-pong, counters in shared SRAM4 |
+| M3 Serial PING / button | ✅ PING → PONG, button → ARMED / CANCELLED |
+| M4 Chunked photo transfer | ✅ stop-and-wait 4 KB chunks, CRC-32, retries |
+| M5 JPEG decode + shrink | ✅ board result = `tools/shrink.py` (mean diff ≈ 0.06 grey levels) |
+| Clocks 400 / 200 MHz | ✅ 242 KB photo in 3.0 s |
+| M6–M12 | processing on the M7, detector, CNN, integration, evaluation |
+
+## Quick start
+
+**Mac (Python 3, from the project folder):**
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r host/requirements.txt
+```
+
+**Board:** plug the USB cable into **CN1** (the ST-LINK side). Build and flash both cores
+from STM32CubeIDE (import `firmware/` with *Search for nested projects*, flash CM7 then CM4),
+or from the command line with STM32_Programmer_CLI.
+
+**Run a session:**
+```bash
+.venv/bin/python host/take_pic.py           # press the BLUE button, look at the camera
+.venv/bin/python host/take_pic.py --keep    # same, but keep the 6 photos
+```
+The script checks the board (PING), waits for the blue button, opens the **MacBook's
+built-in camera** (found by name, so an iPhone Continuity Camera is never picked), takes 6
+photos in ~1 s, sends them, then closes the session and deletes the photos unless `--keep`.
+
+**Other tools:**
+```bash
+.venv/bin/python host/take_pic.py --ping                    # link check: PING -> PONG
+.venv/bin/python host/take_pic.py --listen 30               # print what the board says
+.venv/bin/python host/take_pic.py --files a.jpg b.jpg ...   # send existing JPEGs (no camera)
+.venv/bin/python host/dump_slot.py --slot 0 --compare photo.jpg --show   # board slot vs Mac
+.venv/bin/python tools/shrink.py photo.jpg                  # the board's shrink, in Python
+```
+Photos (`host/captures/`) are personal data and are **git-ignored**.
+
+## Project-specific settings (read before regenerating with CubeMX)
+
+These are particular to **this** project. A new CubeMX project starts from ST's defaults
+and has none of them.
+
+### Clocks (DESIGN.md §4.1)
+- HSE **bypass**, 8 MHz from the ST-LINK → PLL1 → **M7 400 MHz, M4 / AXI / AHB 200 MHz, APB 100 MHz**.
+- Not 480 MHz: the board feeds the core from the **SMPS**, and in that mode the top voltage
+  scale (VOS0) is not available, so the limit is 400 MHz (VOS1).
+- **Never change the supply setting** (`PWR_DIRECT_SMPS_SUPPLY`, RCC page). A supply mode that
+  does not match the board's wiring can leave the chip unable to boot.
+- USART3 is clocked from **PLL3Q = 29.4912 MHz** (fractional PLL, FRACN = 1940), so
+  921 600 baud is exact (BRR = 32).
+
+### Memory map (DESIGN.md §5.1)
+| RAM | Address (M4 view) | Size | Used for |
+|---|---|---|---|
+| SRAM1 | 0x3000_0000 | 128 KB | the 6 image slots (160×120), shared with the M7 (`FRAME_STORE`) |
+| SRAM2 | 0x1002_0000 | 128 KB | M4 variables, buffers, stack (the M4's only linker RAM) |
+| SRAM3 | 0x1004_0000 | 32 KB | JPEG decoder output buffers (`.sram3` section) |
+| SRAM4 | 0x3800_0000 | 64 KB | mailbox shared by both cores (`SHARED_CTRL`) |
+
+ST's default M4 linker script gives the M4 **all of SRAM1–3**. This project's
+`firmware/CM4/STM32H755ZITX_FLASH.ld` is edited by hand so the M4 uses SRAM2 only, SRAM3
+holds the decoder buffers, and SRAM1 stays free for the image slots.
+
+### What CubeMX keeps and what it overwrites
+| Item | Where it lives | On GENERATE CODE |
+|---|---|---|
+| Your code inside `/* USER CODE BEGIN … END */` | `main.c`, `stm32h7xx_it.c`, … | kept |
+| Code outside those blocks in generated files | — | **lost**: put logic in our own files (`serial.c`, `photo_rx_fsm.c`, …) |
+| Our own files (`Core/Src/*_fsm.c`, `Common/Inc/shared.h`, …) | — | never touched |
+| M4 linker script: memory regions, `.sram3` section | `CM4/STM32H755ZITX_FLASH.ld` | kept |
+| **Minimum stack / heap size** | `firmware.ioc` (Project Manager → Linker Settings) | **written into the linker script**: M4 stack must stay **0x2000** there |
+| Clocks, pins, interrupts, priorities | `firmware.ioc` | regenerated from the `.ioc` |
+
+### After regenerating, check
+1. `git diff firmware/CM4/STM32H755ZITX_FLASH.ld` shows no change to the memory regions or `_Min_Stack_Size`.
+2. Both cores build with 0 errors / 0 warnings.
+3. `take_pic.py --ping` answers PONG, and a `--files host/captures/testset/*.jpg` run gives 6 ACKs.
+
+## Repository layout
+```
+DESIGN.md                 specification (kept in sync with the code)
+firmware/                 STM32CubeIDE dual-core project (firmware.ioc = CubeMX settings)
+  Common/Inc/shared.h     shared memory map, HSEM IDs, shared structs (both cores)
+  CM4/Core/Src/           M4: event loop, serial, parser, session, photo receive, shrink, button
+  CM7/Core/Src/           M7: boot, HSEM ping-pong (detector + CNN to come)
+host/                     Mac side: take_pic.py, protocol.py, dump_slot.py
+tools/shrink.py           Python copy of the board's shrink (reference + training data)
+```

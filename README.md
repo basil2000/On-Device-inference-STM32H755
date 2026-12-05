@@ -6,7 +6,8 @@ decides with a small CNN whether it is the enrolled user: **green LED = match, r
 All image processing happens on the microcontroller; the Mac only takes the photos.
 
 - **Cortex-M4 (200 MHz):** serial link, protocol, hardware JPEG decoder, shrinking to 160×120, button, LEDs
-- **Cortex-M7 (400 MHz):** face detection (Viola-Jones) and the int8 CNN *(coming)*
+- **Cortex-M7 (400 MHz):** job controller (gets the 6 photos from the M4, reports back);
+  face detection (Viola-Jones) and the int8 CNN *(coming)*
 
 The full specification (requirements, protocol, memory map, state machines, milestones) is
 in **[DESIGN.md](DESIGN.md)**. This README is the practical guide: how to run it, and the
@@ -22,7 +23,8 @@ project-specific settings you need to know before changing the CubeMX project.
 | M4 Chunked photo transfer | ✅ stop-and-wait 4 KB chunks, CRC-32, retries |
 | M5 JPEG decode + shrink | ✅ board result = `tools/shrink.py` (mean diff ≈ 0.06 grey levels) |
 | Clocks 400 / 200 MHz | ✅ 242 KB photo in 3.0 s |
-| M6–M12 | processing on the M7, detector, CNN, integration, evaluation |
+| M6 Full 6-photo session → M7 job | ✅ M7 checksums each slot; matches the Mac's CRC of a DUMP |
+| M7–M12 | detector, CNN, integration, evaluation |
 
 ## Quick start
 
@@ -102,7 +104,7 @@ DESIGN.md                 specification (kept in sync with the code)
 firmware/                 STM32CubeIDE dual-core project (firmware.ioc = CubeMX settings)
   Common/Inc/shared.h     shared memory map, HSEM IDs, shared structs (both cores)
   CM4/Core/Src/           M4: event loop, serial, parser, session, photo receive, shrink, button
-  CM7/Core/Src/           M7: boot, HSEM ping-pong (detector + CNN to come)
+  CM7/Core/Src/           M7: boot, MPU + caches, job controller (detector + CNN to come)
 host/                     Mac side: take_pic.py, protocol.py, dump_slot.py
 tools/shrink.py           Python copy of the board's shrink (reference + training data)
 ```

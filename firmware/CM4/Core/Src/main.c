@@ -78,28 +78,15 @@ volatile diag_t g_diag;
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-/* HSEM ping-pong with the M7: toggle yellow, count a pong, ring the M7 back. */
-static void on_hsem_ping(void)
-{
-  HAL_GPIO_TogglePin(LED_YELLOW_GPIO_Port, LED_YELLOW_Pin);
-
-  SHARED_CTRL->pong_count++;
-  __DMB();   /* the count must be in memory before the M7 is interrupted */
-
-  if (HAL_HSEM_FastTake(HSEM_JOB) == HAL_OK)
-  {
-    HAL_HSEM_Release(HSEM_JOB, 0);   /* release -> HSEM1 interrupt on the M7 */
-  }
-}
-
 /* Dispatcher: hand one event to whoever handles it (DESIGN.md 7). */
 static void dispatch(const event_t *ev)
 {
   switch (ev->type)
   {
     case EV_BTN_EDGE:  button_on_edge(HAL_GetTick()); break;
-    case EV_HSEM_PING: on_hsem_ping();                break;
     case EV_UART_ERR:  serial_restart();              break;
+    case EV_CM7_READY:
+    case EV_RESULT:
     case EV_BTN:
     case EV_FRAME:
     case EV_FRAME_BAD:
@@ -163,10 +150,13 @@ int main(void)
   MX_CRC_Init();
   MX_JPEG_Init();
   /* USER CODE BEGIN 2 */
-  /* Ask the HSEM block to interrupt the M4 whenever the M7 releases
-     HSEM_RESULT (the "ping"). */
+  /* DESIGN.md 7.1 row 1: be interrupted when the M7 releases HSEM_CM7_READY
+     (boot finished) or HSEM_RESULT (job finished). HSEM 0 is also the
+     boot-sync semaphore; an early ring may be missed here, which is why the
+     session also checks SHARED_CTRL->cm7_ready itself while in WAIT_CM7. */
   __HAL_HSEM_CLEAR_FLAG(__HAL_HSEM_SEMID_TO_MASK(HSEM_RESULT));
-  HAL_HSEM_ActivateNotification(__HAL_HSEM_SEMID_TO_MASK(HSEM_RESULT));
+  HAL_HSEM_ActivateNotification(__HAL_HSEM_SEMID_TO_MASK(HSEM_CM7_READY) |
+                                __HAL_HSEM_SEMID_TO_MASK(HSEM_RESULT));
 
   g_diag.crc_selftest      = crc32_selftest();            /* expect 0xCBF43926 */
   g_diag.crc_selftest_cont = crc32_selftest_continue();   /* expect 0xCBF43926 */
@@ -174,7 +164,7 @@ int main(void)
   parser_init();
   button_init();
   serial_init();      /* start circular DMA reception from the Mac */
-  session_init();     /* sends READY */
+  session_init();     /* WAIT_CM7: READY is sent once the M7 says it is ready */
 
   uint32_t last_heartbeat = HAL_GetTick();
   /* USER CODE END 2 */
@@ -223,12 +213,15 @@ int main(void)
   */
 void HAL_HSEM_FreeCallback(uint32_t SemMask)
 {
+  /* HAL_HSEM_IRQHandler switched these notifications off; switch them back on. */
+  if (SemMask & __HAL_HSEM_SEMID_TO_MASK(HSEM_CM7_READY))
+  {
+    (void)evq_push_type(EV_CM7_READY);
+    HAL_HSEM_ActivateNotification(__HAL_HSEM_SEMID_TO_MASK(HSEM_CM7_READY));
+  }
   if (SemMask & __HAL_HSEM_SEMID_TO_MASK(HSEM_RESULT))
   {
-    (void)evq_push_type(EV_HSEM_PING);
-
-    /* HAL_HSEM_IRQHandler switched this notification off; switch it back on
-       so the next ping also interrupts us. */
+    (void)evq_push_type(EV_RESULT);
     HAL_HSEM_ActivateNotification(__HAL_HSEM_SEMID_TO_MASK(HSEM_RESULT));
   }
 }

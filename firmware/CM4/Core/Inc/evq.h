@@ -18,7 +18,8 @@ typedef enum {
   EV_NONE = 0,
   EV_BTN_EDGE,      /* EXTI13 rising edge (raw, may bounce)        - from ISR  */
   EV_BTN,           /* one clean button press (after debounce)     - FSM-4     */
-  EV_HSEM_PING,     /* M7 released HSEM_RESULT                     - from ISR  */
+  EV_CM7_READY,     /* M7 released HSEM_CM7_READY (boot finished)  - from ISR  */
+  EV_RESULT,        /* M7 released HSEM_RESULT (job finished)      - from ISR  */
   EV_UART_ERR,      /* USART3 error stopped the DMA reception      - from ISR  */
   EV_FRAME,         /* valid frame received (CRC OK)               - FSM-2     */
   EV_FRAME_BAD,     /* frame rejected                              - FSM-2     */

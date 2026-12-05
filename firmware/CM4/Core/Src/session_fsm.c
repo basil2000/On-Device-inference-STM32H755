@@ -3,38 +3,63 @@
   * @file    session_fsm.c
   * @brief   FSM-1: session controller (DESIGN.md 7.1).
   *
-  *  Implemented now (rows of the DESIGN.md 7.1 table):
-  *    boot             -> send READY, IDLE  (WAIT_CM7 comes with the M7 job controller)
-  *    #4  IDLE  EV_BTN -> n = 0, slot_valid_mask = 0, job_id++, send ARMED, ARMED
-  *    #5  IDLE  PHOTO_* frame -> send "NAK <slot> - NOT_ARMED"
-  *    #6  ARMED PHOTO_* frame -> FSM-3, reset the inactivity timer
-  *    #7  ARMED EV_PHOTO_OK   -> set slot bit, n++
-  *    #8  ARMED EV_PHOTO_FAIL -> nothing (FSM-3 already sent the NAK)
-  *    #10 ARMED EV_BTN or CANCEL -> FSM-3 abort, send CANCELLED, IDLE
-  *    #11 ARMED 60 s without photo frames -> send ERR TIMEOUT, IDLE
-  *        (DESIGN.md goes through ERROR for 3 s; added with the result display)
-  *    any state PING   -> send PONG
-  *    bad frame        -> send "NAK <slot|-> <seq|-> <HDR|CRC|TIMEOUT>"
- *    any state DUMP   -> "DUMP <slot> 19200" + pixels, or "NAK <slot> - EMPTY"
-  *  After the 6th photo (n == 6) the session stays ARMED for now; handing the
-  *  job to the M7 (#9, PROC_WAIT) comes with the M7 job controller.
+  *  WAIT_CM7 -> IDLE -> ARMED -> PROC_WAIT -> SHOW_RESULT -> IDLE
+  *                 ^       \__________________________ ERROR (3 s) __/
+  *
+  *  Rows of the DESIGN.md 7.1 table:
+  *    #1  BOOT        init done                -> WAIT_CM7 (session_init)
+  *    #2  WAIT_CM7    EV_CM7_READY / cm7_ready -> send READY, IDLE
+  *    #3  WAIT_CM7    3 s                      -> send ERR CM7, ERROR
+  *    #4  IDLE        EV_BTN                   -> n = 0, slots cleared, job_id++, ARMED
+  *    #5  IDLE        PHOTO_* frame            -> NAK <slot> - NOT_ARMED
+  *    #6  ARMED       PHOTO_* frame            -> FSM-3, reset inactivity timer
+  *    #7  ARMED       EV_PHOTO_OK [n < 5]      -> set slot bit, n++
+  *    #8  ARMED       EV_PHOTO_FAIL            -> (FSM-3 already sent the NAK)
+  *    #9  ARMED       EV_PHOTO_OK [n == 5]     -> set bit 5, status = PENDING, DMB,
+  *                                                ring HSEM_JOB, PROC_WAIT
+  *    #10 ARMED       EV_BTN / CANCEL          -> FSM-3 abort, CANCELLED, IDLE
+  *    #11 ARMED       60 s without data        -> FSM-3 abort, ERR TIMEOUT, ERROR
+  *    #12 PROC_WAIT   EV_RESULT [DONE]         -> send results, SHOW_RESULT
+  *                                                (M6: "SUM <slot> <crc>" x 6; the
+  *                                                 FACE / RESULT lines come with the CNN)
+  *    #13 PROC_WAIT   EV_RESULT [ERROR] / 5 s  -> ERR PROC, ERROR
+  *    #14 PROC_WAIT   PHOTO_* frame            -> NAK <slot> - BUSY
+  *    #15 PROC_WAIT   EV_BTN                   -> ignored
+  *    #16 SHOW_RESULT 5 s                      -> IDLE
+  *    #17 SHOW_RESULT EV_BTN                   -> same as #4
+  *    #18 ERROR       3 s or EV_BTN            -> IDLE
+  *    any state: PING -> PONG; DUMP -> slot pixels or NAK EMPTY;
+  *               bad frame -> NAK <slot|-> <seq|-> <HDR|CRC|TIMEOUT>
   ******************************************************************************
   */
 #include "session_fsm.h"
 #include "serial.h"
 #include "parser_fsm.h"
 #include "photo_rx_fsm.h"
-#include "main.h"           /* HAL_GetTick */
+#include "main.h"           /* HAL_GetTick, HSEM */
 #include "../../../Common/Inc/shared.h"
 #include <stdio.h>
 
-#define ARMED_TIMEOUT_MS 60000U   /* DESIGN.md 7.1 row 11 */
+#define CM7_TIMEOUT_MS    3000U    /* row 3  */
+#define ARMED_TIMEOUT_MS 60000U    /* row 11 */
+#define PROC_TIMEOUT_MS   5000U    /* row 13 */
+#define SHOW_MS           5000U    /* row 16 */
+#define ERROR_MS          3000U    /* row 18 */
 
-typedef enum { S_IDLE, S_ARMED } sstate_t;
+typedef enum { S_WAIT_CM7, S_IDLE, S_ARMED, S_PROC_WAIT, S_SHOW_RESULT, S_ERROR } sstate_t;
 
 static sstate_t state;
 static uint8_t  n;               /* photos stored in this session (0..6) */
+static uint32_t t_state;         /* when the current state was entered */
 static uint32_t last_activity_ms;
+
+static void enter(sstate_t s)
+{
+  state = s;
+  t_state = HAL_GetTick();
+}
+
+static int32_t in_state_ms(uint32_t now) { return (int32_t)(now - t_state); }
 
 static const char *reason_text(uint8_t reason)
 {
@@ -52,35 +77,47 @@ static int is_photo_frame(uint8_t t)
   return t == FT_PHOTO_START || t == FT_PHOTO_CHUNK || t == FT_PHOTO_END;
 }
 
-static void go_idle(const char *line)
+void session_init(void)                                          /* row 1 */
+{
+  photo_rx_init();
+  enter(S_WAIT_CM7);              /* READY is sent once the M7 is ready */
+}
+
+static void arm(void)                                            /* row 4 */
+{
+  n = 0;
+  SHARED_CTRL->slot_valid_mask = 0;   /* clear the 6 photo slots */
+  SHARED_CTRL->status = JOB_NONE;
+  SHARED_CTRL->job_id++;
+  photo_rx_reset();
+  last_activity_ms = HAL_GetTick();
+  serial_send_line("ARMED");
+  enter(S_ARMED);
+}
+
+static void to_idle(const char *line)
+{
+  photo_rx_reset();
+  if (line) serial_send_line(line);
+  enter(S_IDLE);
+}
+
+static void to_error(const char *line)
 {
   photo_rx_reset();
   serial_send_line(line);
-  state = S_IDLE;
-}
-
-void session_init(void)
-{
-  state = S_IDLE;
-  photo_rx_init();
-  serial_send_line("READY");
+  enter(S_ERROR);
 }
 
 static void on_button(void)
 {
-  if (state == S_IDLE)                                             /* row 4 */
+  switch (state)
   {
-    n = 0;
-    SHARED_CTRL->slot_valid_mask = 0;   /* clear the 6 photo slots */
-    SHARED_CTRL->job_id++;
-    photo_rx_reset();
-    last_activity_ms = HAL_GetTick();
-    serial_send_line("ARMED");
-    state = S_ARMED;
-  }
-  else /* S_ARMED */                                               /* row 10 */
-  {
-    go_idle("CANCELLED");
+    case S_IDLE:        arm();                 break;   /* row 4  */
+    case S_SHOW_RESULT: arm();                 break;   /* row 17 */
+    case S_ARMED:       to_idle("CANCELLED");  break;   /* row 10 */
+    case S_ERROR:       to_idle(NULL);         break;   /* row 18 */
+    default:                                   break;   /* WAIT_CM7, PROC_WAIT (row 15): ignored */
   }
 }
 
@@ -96,21 +133,26 @@ static void on_frame(const event_t *ev)
 
   if (ev->frame_type == FT_CANCEL)
   {
-    if (state == S_ARMED) go_idle("CANCELLED");                    /* row 10 */
+    if (state == S_ARMED) to_idle("CANCELLED");                  /* row 10 */
     return;
   }
 
   if (is_photo_frame(ev->frame_type))
   {
-    if (state == S_IDLE)                                           /* row 5 */
-    {
-      snprintf(line, sizeof(line), "NAK %u - NOT_ARMED", (unsigned)ev->slot);
-      serial_send_line(line);
-    }
-    else                                                           /* row 6 */
+    if (state == S_ARMED)                                        /* row 6 */
     {
       last_activity_ms = HAL_GetTick();
       photo_rx_on_frame(ev, n);
+    }
+    else if (state == S_PROC_WAIT)                               /* row 14 */
+    {
+      snprintf(line, sizeof(line), "NAK %u - BUSY", (unsigned)ev->slot);
+      serial_send_line(line);
+    }
+    else                                                         /* row 5 */
+    {
+      snprintf(line, sizeof(line), "NAK %u - NOT_ARMED", (unsigned)ev->slot);
+      serial_send_line(line);
     }
     return;
   }
@@ -149,12 +191,52 @@ static void on_bad_frame(const event_t *ev)
   serial_send_line(line);
 }
 
-static void on_photo_ok(const event_t *ev)                         /* row 7 */
+static void on_photo_ok(const event_t *ev)                       /* rows 7, 9 */
 {
-  if (state == S_ARMED && ev->slot == n && n < NUM_SLOTS)
+  if (state != S_ARMED || ev->slot != n || n >= NUM_SLOTS) return;
+
+  SHARED_CTRL->slot_valid_mask |= (uint8_t)(1U << n);
+  n++;
+
+  if (n == NUM_SLOTS)                                            /* row 9 */
   {
-    SHARED_CTRL->slot_valid_mask |= (uint8_t)(1U << n);
-    n++;
+    SHARED_CTRL->status = JOB_PENDING;
+    __DMB();                      /* slots + status in memory before the M7 looks */
+    if (HAL_HSEM_FastTake(HSEM_JOB) == HAL_OK)
+    {
+      HAL_HSEM_Release(HSEM_JOB, 0);   /* -> HSEM1 interrupt on the M7 */
+    }
+    enter(S_PROC_WAIT);
+  }
+}
+
+static void on_result(void)                                      /* rows 12, 13 */
+{
+  if (state != S_PROC_WAIT) return;
+
+  if (SHARED_CTRL->status == JOB_DONE)
+  {
+    char line[40];
+    for (uint32_t i = 0; i < NUM_SLOTS; i++)
+    {
+      snprintf(line, sizeof(line), "SUM %u %08lX",
+               (unsigned)i, (unsigned long)SHARED_CTRL->slot_crc[i]);
+      serial_send_line(line);
+    }
+    enter(S_SHOW_RESULT);
+  }
+  else
+  {
+    to_error("ERR PROC");
+  }
+}
+
+static void cm7_is_ready(void)                                   /* row 2 */
+{
+  if (state == S_WAIT_CM7 && SHARED_CTRL->cm7_ready == 1U)
+  {
+    serial_send_line("READY");
+    enter(S_IDLE);
   }
 }
 
@@ -162,6 +244,8 @@ void session_on_event(const event_t *ev)
 {
   switch (ev->type)
   {
+    case EV_CM7_READY:  cm7_is_ready();    break;
+    case EV_RESULT:     on_result();       break;
     case EV_BTN:        on_button();       break;
     case EV_FRAME:      on_frame(ev);      break;
     case EV_FRAME_BAD:  on_bad_frame(ev);  break;
@@ -175,9 +259,33 @@ void session_tick(uint32_t now_ms)
 {
   photo_rx_tick(now_ms);
 
-  if (state == S_ARMED &&
-      (int32_t)(now_ms - last_activity_ms) > (int32_t)ARMED_TIMEOUT_MS) /* row 11 */
+  switch (state)
   {
-    go_idle("ERR TIMEOUT");
+    case S_WAIT_CM7:
+      cm7_is_ready();   /* also checks the flag, in case the HSEM ring came early */
+      if (state == S_WAIT_CM7 && in_state_ms(now_ms) > (int32_t)CM7_TIMEOUT_MS)
+        to_error("ERR CM7");                                     /* row 3 */
+      break;
+
+    case S_ARMED:
+      if ((int32_t)(now_ms - last_activity_ms) > (int32_t)ARMED_TIMEOUT_MS)
+        to_error("ERR TIMEOUT");                                 /* row 11 */
+      break;
+
+    case S_PROC_WAIT:
+      if (in_state_ms(now_ms) > (int32_t)PROC_TIMEOUT_MS)
+        to_error("ERR PROC");                                    /* row 13 */
+      break;
+
+    case S_SHOW_RESULT:
+      if (in_state_ms(now_ms) > (int32_t)SHOW_MS) enter(S_IDLE); /* row 16 */
+      break;
+
+    case S_ERROR:
+      if (in_state_ms(now_ms) > (int32_t)ERROR_MS) enter(S_IDLE); /* row 18 */
+      break;
+
+    default:
+      break;
   }
 }

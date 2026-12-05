@@ -129,6 +129,33 @@ def send_with_retry(ser, slot, data, on_chunk=None):
             raise
 
 
+def wait_job_result(ser, timeout_s=6.0):
+    """After the 6th photo the board hands the job to the M7 and then sends one
+    "SUM <slot> <crc32>" line per slot (M6; FACE / RESULT lines come with the
+    CNN). Returns ({slot: crc_hex}, None) or (None, error text)."""
+    sums = {}
+    deadline = time.monotonic() + timeout_s
+    while len(sums) < NUM_PHOTOS:
+        left = deadline - time.monotonic()
+        line = protocol.wait_reply(ser, lambda l: l.startswith(("SUM ", "ERR")), max(left, 0))
+        if line is None:
+            return None, "no result from the board"
+        if line.startswith("ERR"):
+            return None, f"board: {line}"
+        _, slot, crc = line.split()
+        sums[int(slot)] = crc
+    return sums, None
+
+
+def print_job_result(sums, err):
+    if err:
+        print(f"Processing failed: {err}")
+        return
+    print("M7 processed the 6 slots (CRC-32 of each 160x120 slot):")
+    for slot in sorted(sums):
+        print(f"  SUM {slot} {sums[slot]}")
+
+
 def describe_end(reason, line):
     if reason == "QUIT":
         return "stopped by the user"
@@ -148,13 +175,19 @@ def send_files(port, paths):
     print(f"{ser.port}: sending {len(paths)} file(s)")
     start_clean(ser)
     wait_armed(ser)
+    board_finished = False
     try:
         total_t0 = time.monotonic()
         for slot, path in enumerate(paths):
             send_one_file(ser, slot, path)
         print(f"Done: {len(paths)} photo(s) in {time.monotonic() - total_t0:.1f} s")
+        if len(paths) == NUM_PHOTOS:
+            sums, err = wait_job_result(ser)
+            print_job_result(sums, err)
+            board_finished = sums is not None   # the board leaves the session by itself
     finally:
-        close_session(ser)
+        if not board_finished:
+            close_session(ser)
     return 0
 
 
@@ -337,6 +370,7 @@ def camera_session(args):
     sender = None
     cap = None
     stored = 0
+    board_finished = False
     try:
         # --- 1) camera: settle ~1 s while you look at it, then a burst of 6 ---
         cap = open_camera(args)
@@ -382,7 +416,13 @@ def camera_session(args):
         if sender.error:
             msg = describe_end(*sender.error)
         else:
-            msg = f"All {NUM_PHOTOS} photos stored on the board"
+            print(f"All {NUM_PHOTOS} photos stored on the board")
+            cv2.imshow(win, thumbnails(photos, "Board is processing the 6 photos...", stored))
+            cv2.waitKey(1)
+            sums, err = wait_job_result(ser)
+            print_job_result(sums, err)
+            board_finished = sums is not None
+            msg = "Board processed all 6 photos" if sums else f"Processing failed: {err}"
         print(msg)
         cv2.imshow(win, thumbnails(photos, msg, stored))
         cv2.waitKey(2500)                     # leave the result on screen briefly
@@ -394,7 +434,8 @@ def camera_session(args):
             sender.stop = True
             sender.join(timeout=15)           # e.g. Ctrl+C: let the photo in progress end
         cv2.destroyAllWindows()
-        close_session(ser)
+        if not board_finished:                # a finished job ends the session on the board
+            close_session(ser)
         if args.keep:
             print(f"Kept {len(paths)} photo(s) in {session_dir}")
         else:

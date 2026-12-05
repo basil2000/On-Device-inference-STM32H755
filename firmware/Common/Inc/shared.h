@@ -67,11 +67,10 @@ typedef struct {
     volatile uint32_t     detect_cycles[NUM_SLOTS];
     volatile uint32_t     classify_cycles[NUM_SLOTS];
 
-    /* Bring-up diagnostics for the HSEM ping-pong test (not in DESIGN.md 5.4).
-     * Readable from the debugger to check that both directions work. */
-    volatile uint32_t     ping_count;       /* M7: pings sent    (M7 -> M4, HSEM_RESULT) */
-    volatile uint32_t     pong_count;       /* M4: pongs sent    (M4 -> M7, HSEM_JOB)    */
-    volatile uint32_t     pong_seen;        /* M7: pongs received in its HSEM interrupt   */
+    /* M6 check: CRC-32 (= zlib.crc32) of each 160x120 slot as the M7 read it.
+     * The M4 reports it as "SUM <slot> <crc>"; the Mac compares it with a DUMP
+     * of the slot, which proves the M7 sees exactly the bytes the M4 wrote. */
+    volatile uint32_t     slot_crc[NUM_SLOTS];
 } shared_ctrl_t;
 
 #define SHARED_CTRL   ((shared_ctrl_t *) SHARED_CTRL_ADDR)

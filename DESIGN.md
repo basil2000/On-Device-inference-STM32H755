@@ -255,6 +255,9 @@ mode moves one 32-bit word per FIFO event) held the main loop up; 16 KB can neve
 The M7 has a D-cache and the M4 does not.
 - The M7's **MPU** marks SRAM4 (control block) as non-cacheable, shareable.
 - Before reading a slot, the M7 calls `SCB_InvalidateDCache_by_Addr()` on it.
+  Verified by experiment (M6): with the invalidate removed, a second job with the photos in
+  reverse order gave wrong checksums for 3 of 6 slots (stale 32-byte lines from the first
+  job left scattered in the 16 KB D-cache); with it, 6 of 6 match.
 - Both cores put a `__DMB()` between writing data and raising an HSEM notification.
 
 ### 5.4 Shared structures (`firmware/Common/Inc/shared.h`)
@@ -295,8 +298,9 @@ typedef struct {
     volatile int8_t       score_q[NUM_SLOTS];
     volatile uint32_t     detect_cycles[NUM_SLOTS];
     volatile uint32_t     classify_cycles[NUM_SLOTS];
-    /* bring-up diagnostics of the HSEM ping-pong test (M2), read with the debugger */
-    volatile uint32_t     ping_count, pong_count, pong_seen;
+    /* M6 check: CRC-32 (= zlib.crc32) of each slot as the M7 read it; the M4 reports
+       it as "SUM <slot> <crc>" and the Mac compares it with a DUMP of the slot */
+    volatile uint32_t     slot_crc[NUM_SLOTS];
 } shared_ctrl_t;
 #define SHARED_CTRL  ((shared_ctrl_t *) 0x38000000UL)   /* the M7 clears it before waking the M4 */
 ```
@@ -349,6 +353,7 @@ Every frame has the same layout:
 | `DUMP <slot> 19200` + raw bytes | Debug image readback |
 | `FACE <slot> <x> <y> <w> <h> <score>` / `FACE <slot> NONE` | Detection result per photo |
 | `RESULT <MATCH\|NO_MATCH> <yes>/6` | Final decision |
+| `SUM <slot> <crc32 hex>` | M6 check (until FACE / RESULT exist): CRC-32 of the slot as the M7 read it; 6 lines after the job |
 | `CANCELLED` / `ERR <reason>` | Session ended early |
 
 ### 6.3 Rules
@@ -628,6 +633,16 @@ stateDiagram-v2
 | 8 | DECIDE | — | majority vote | PUBLISH |
 | 9 | PUBLISH | — | `status=DONE`, `__DMB()`, ring HSEM 2 | WAIT_JOB |
 
+Implementation notes (`CM7/Core/Src/job_fsm.c`):
+- **M6 version:** PROCESS computes the CRC-32 of each slot (`slot_crc[i]`, time in
+  `detect_cycles[i]`) instead of FSM-7; INIT / SELF_TEST / DECIDE are added with the
+  detector and the CNN. Measured: ~763 µs per slot, 6 ms for the whole job.
+- The M7 enables the **D2 SRAM1 clock** before reading the slots.
+- WAIT_JOB sleeps with `WFI`. `HAL_DBGMCU_EnableDBGSleepMode()` keeps the debug clocks
+  running in sleep; without it the programmer / debugger cannot reach the M7.
+- The MPU and caches are switched on after the boot-sync wait, so a faster (cached)
+  loop cannot shorten that wait.
+
 ---
 
 ### 7.7 FSM-7 — M7 Vision Pipeline (per 160×120 image)
@@ -836,7 +851,8 @@ course proj/
 │   │   ├── button_fsm.c  led_fsm.c    # FSM-4, FSM-5
 │   │   └── (Inc/diag.h)               # g_diag counters, read with the debugger
 │   └── CM7/Core/Src/
-│       ├── main.c                     # FSM-6
+│       ├── main.c                     # boot, MPU + caches, calls FSM-6
+│       ├── job_fsm.c                  # FSM-6 job controller
 │       ├── pipeline.c                 # FSM-7
 │       └── X-CUBE-AI/App/             # generated network files
 ├── tools/
@@ -868,7 +884,7 @@ course proj/
 | M3 | Serial PING | `take_pic.py --ping` gets `PONG`. Button sends `ARMED`. |
 | M4 | Chunked transfer | A `take_pic.py` JPEG is sent in chunks. The board's whole-file CRC matches the Mac's. (No decoding yet.) |
 | M5 | JPEG decode + shrink | Board decodes and shrinks one photo. `dump_slot.py` shows it, and it matches `shrink.py` (mean abs. difference ≤ 2 grey levels). |
-| M6 | Full 6-photo session | `take_pic.py` burst of 6 → 6 slots filled → M7 prints a checksum of each slot |
+| M6 | Full 6-photo session | `take_pic.py` burst of 6 → 6 slots filled → M7 checksums each slot → 6 `SUM` lines that equal the CRC-32 of a `DUMP` of each slot |
 | M7 | Vision lib on Mac | `vision_cli` boxes match OpenCV `detectMultiScale` (IoU ≥ 0.7) on 50 images |
 | M8 | Detector on M7 | Board boxes = Mac boxes (±1 px). DETECT time measured. |
 | M9 | Classifier trained | ≥ 95 % validation accuracy, confusion matrix recorded |

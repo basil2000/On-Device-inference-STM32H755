@@ -24,6 +24,7 @@
 /* USER CODE BEGIN Includes */
 #include <string.h>
 #include "../../../Common/Inc/shared.h"   /* firmware/Common/Inc/shared.h */
+#include "job_fsm.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -103,6 +104,11 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
+  /* MPU (SRAM4 non-cacheable) + I/D caches (DESIGN.md 5.3, 7.6 row 1).
+     Done after the boot-sync wait above, so a faster cached loop cannot cut
+     that wait short. */
+  job_mpu_and_caches();
+
   /* Initialise the shared control block in SRAM4 while the M4 is still asleep,
      so the M4 never sees leftover values from before the reset. */
   memset((void *)SHARED_CTRL, 0, sizeof(shared_ctrl_t));
@@ -139,10 +145,8 @@ Error_Handler();
   /* Initialize all configured peripherals */
   MX_DMA_Init();
   /* USER CODE BEGIN 2 */
-  /* Ask the HSEM block to interrupt the M7 whenever the M4 releases HSEM_JOB
-     (the "pong"). */
-  __HAL_HSEM_CLEAR_FLAG(__HAL_HSEM_SEMID_TO_MASK(HSEM_JOB));
-  HAL_HSEM_ActivateNotification(__HAL_HSEM_SEMID_TO_MASK(HSEM_JOB));
+  job_init();             /* FSM-6 INIT: cycle counter, SRAM1 clock, HSEM_JOB */
+  job_announce_ready();   /* FSM-6 READY: cm7_ready = 1, ring HSEM_CM7_READY */
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -152,17 +156,7 @@ Error_Handler();
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* HSEM ping-pong test: once a second, count a ping in shared memory and
-       ring the M4's doorbell (take + release HSEM_RESULT). */
-    HAL_Delay(1000);
-
-    SHARED_CTRL->ping_count++;
-    __DMB();   /* the count must be in memory before the M4 is interrupted */
-
-    if (HAL_HSEM_FastTake(HSEM_RESULT) == HAL_OK)
-    {
-      HAL_HSEM_Release(HSEM_RESULT, 0);   /* release -> HSEM2 interrupt on the M4 */
-    }
+    job_poll();           /* FSM-6: run a job if one is pending, else sleep */
   }
   /* USER CODE END 3 */
 }
@@ -233,14 +227,7 @@ void SystemClock_Config(void)
   */
 void HAL_HSEM_FreeCallback(uint32_t SemMask)
 {
-  if (SemMask & __HAL_HSEM_SEMID_TO_MASK(HSEM_JOB))
-  {
-    SHARED_CTRL->pong_seen++;   /* the M4 answered our ping */
-
-    /* HAL_HSEM_IRQHandler switched this notification off; switch it back on
-       so the next pong also interrupts us. */
-    HAL_HSEM_ActivateNotification(__HAL_HSEM_SEMID_TO_MASK(HSEM_JOB));
-  }
+  job_on_hsem(SemMask);   /* HSEM_JOB from the M4 -> run the job (job_fsm.c) */
 }
 /* USER CODE END 4 */
 

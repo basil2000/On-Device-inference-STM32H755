@@ -20,8 +20,9 @@
   *    #10 ARMED       EV_BTN / CANCEL          -> FSM-3 abort, CANCELLED, IDLE
   *    #11 ARMED       60 s without data        -> FSM-3 abort, ERR TIMEOUT, ERROR
   *    #12 PROC_WAIT   EV_RESULT [DONE]         -> send results, SHOW_RESULT
-  *                                                (M6: "SUM <slot> <crc>" x 6; the
-  *                                                 FACE / RESULT lines come with the CNN)
+  *                                                (M8: 6 x "FACE <slot> x y w h | NONE",
+  *                                                 6 x "TIME <slot> <us>"; the score
+  *                                                 and the RESULT line come with the CNN)
   *    #13 PROC_WAIT   EV_RESULT [ERROR] / 5 s  -> ERR PROC, ERROR
   *    #14 PROC_WAIT   PHOTO_* frame            -> NAK <slot> - BUSY
   *    #15 PROC_WAIT   EV_BTN                   -> ignored
@@ -216,11 +217,21 @@ static void on_result(void)                                      /* rows 12, 13 
 
   if (SHARED_CTRL->status == JOB_DONE)
   {
-    char line[40];
-    for (uint32_t i = 0; i < NUM_SLOTS; i++)
+    char line[48];
+    for (uint32_t i = 0; i < NUM_SLOTS; i++)      /* DESIGN.md 6.2 (score added with the CNN) */
     {
-      snprintf(line, sizeof(line), "SUM %u %08lX",
-               (unsigned)i, (unsigned long)SHARED_CTRL->slot_crc[i]);
+      const volatile face_box_t *b = &SHARED_CTRL->box[i];
+      if (b->found)
+        snprintf(line, sizeof(line), "FACE %u %u %u %u %u", (unsigned)i,
+                 (unsigned)b->x, (unsigned)b->y, (unsigned)b->w, (unsigned)b->h);
+      else
+        snprintf(line, sizeof(line), "FACE %u NONE", (unsigned)i);
+      serial_send_line(line);
+    }
+    for (uint32_t i = 0; i < NUM_SLOTS; i++)      /* M7 time per photo (DWT, 400 MHz) */
+    {
+      snprintf(line, sizeof(line), "TIME %u %lu", (unsigned)i,
+               (unsigned long)(SHARED_CTRL->detect_cycles[i] / 400U));
       serial_send_line(line);
     }
     enter(S_SHOW_RESULT);

@@ -6,8 +6,8 @@ decides with a small CNN whether it is the enrolled user: **green LED = match, r
 All image processing happens on the microcontroller; the Mac only takes the photos.
 
 - **Cortex-M4 (200 MHz):** serial link, protocol, hardware JPEG decoder, shrinking to 160×120, button, LEDs
-- **Cortex-M7 (400 MHz):** job controller (gets the 6 photos from the M4, reports back);
-  face detection (Viola-Jones) and the int8 CNN *(coming)*
+- **Cortex-M7 (400 MHz):** job controller (gets the 6 photos from the M4, reports back),
+  face detection (Viola-Jones, ~99 ms per photo); the int8 CNN *(coming)*
 
 The full specification (requirements, protocol, memory map, state machines, milestones) is
 in **[DESIGN.md](DESIGN.md)**. This README is the practical guide: how to run it, and the
@@ -25,7 +25,8 @@ project-specific settings you need to know before changing the CubeMX project.
 | Clocks 400 / 200 MHz | done: 242 KB photo in 3.0 s |
 | M6 Full 6-photo session to the M7 | done: M7 checksums each slot; matches the Mac's CRC of a DUMP |
 | M7 Face detector on the Mac | done: our C detector = OpenCV on 64/64 photos (mean IoU 0.989) |
-| M8-M12 | detector on the M7, CNN, integration, evaluation |
+| M8 Face detector on the M7 | done: board boxes = Mac boxes on the same pixels; ~99 ms per photo |
+| M9-M12 | CNN training, CNN on the M7, integration, evaluation |
 
 ## Quick start
 
@@ -47,6 +48,8 @@ or from the command line with STM32_Programmer_CLI.
 The script checks the board (PING), waits for the blue button, opens the **MacBook's
 built-in camera** (found by name, so an iPhone Continuity Camera is never picked), takes 6
 photos in ~1 s, sends them, then closes the session and deletes the photos unless `--keep`.
+The board answers with the face box it found in each photo and the M7 time; the script
+prints them and draws the boxes on the thumbnails.
 
 **Other tools:**
 ```bash
@@ -65,6 +68,14 @@ python3 -m venv .venv-cv4 && .venv-cv4/bin/pip install -r tools/requirements-ref
 make -C tools/vision_cli                            # build the detector for the Mac
 .venv-cv4/bin/python tools/test_detector.py host/captures [--show]
 ```
+**Face detector on the board (M8):** sends 6 JPEGs (press the blue button when asked),
+then reads each slot back and runs the Mac build on exactly the same pixels:
+```bash
+.venv/bin/python tools/check_board_detector.py a.jpg b.jpg c.jpg d.jpg e.jpg f.jpg   # or a folder of JPEGs
+```
+The vision files are compiled with `#pragma GCC optimize("O2")` at the top, because the
+CubeIDE Debug configuration builds everything at `-O0` (4-6 times slower). Keep the pragma
+when adding files to `Common/vision/`.
 Photos (`host/captures/`) are personal data and are **git-ignored**.
 
 ## Project-specific settings (read before regenerating with CubeMX)
@@ -115,9 +126,10 @@ firmware/                 STM32CubeIDE dual-core project (firmware.ioc = CubeMX 
   Common/Inc/shared.h     shared memory map, HSEM IDs, shared structs (both cores)
   Common/vision/          face detector in portable C (builds on the Mac and the M7)
   CM4/Core/Src/           M4: event loop, serial, parser, session, photo receive, shrink, button
-  CM7/Core/Src/           M7: boot, MPU + caches, job controller (detector + CNN to come)
+  CM7/Core/Src/           M7: boot, MPU + caches, job controller (runs the detector; CNN to come)
 host/                     Mac side: take_pic.py, protocol.py, dump_slot.py
 tools/shrink.py           Python copy of the board's shrink (reference + training data)
 tools/cascade_to_c.py     OpenCV face model -> C tables for the detector
 tools/vision_cli/         Mac build of the board's detector; test_detector.py compares it with OpenCV
+tools/check_board_detector.py   board boxes vs Mac boxes on the same slots, M7 time (M8)
 ```

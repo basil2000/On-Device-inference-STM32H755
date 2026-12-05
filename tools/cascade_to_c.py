@@ -7,6 +7,10 @@ The cascade is OpenCV's haarcascade_frontalface_default.xml (25 stages, stump
 weak classifiers, 24x24 window). It is a trained model of what *any* frontal face
 looks like; we only convert its numbers, we do not train it.
 
+Each stump is written with its 2-3 rectangles already turned into corner offsets
+in an integral image with rows of STRIDE (= VJ_STRIDE) entries, so the board does
+no index arithmetic per rectangle (DESIGN.md 7.7).
+
 Usage (needs the OpenCV 4 reference environment, .venv-cv4):
   .venv-cv4/bin/python tools/cascade_to_c.py
   .venv-cv4/bin/python tools/cascade_to_c.py --xml path/to/cascade.xml --out firmware/Common/vision
@@ -78,8 +82,37 @@ def f32(v):
     return s + "f"
 
 
-def write(out_dir, xml_path, win_w, win_h, stages, stumps, features, rects):
+# Row length of the board's integral images: VJ_STRIDE = VJ_MAX_W + 1 in vision.h.
+STRIDE = 161
+
+
+def compile_stumps(stumps, features, rects, stride):
+    """Give every stump its own rectangles as integral-image corner offsets
+    (top-left, top-right, bottom-left, bottom-right from the window's top-left
+    entry), so the detector needs 4 loads per rectangle and no lookups."""
+    out = []
+    for feat, thr, l, r in stumps:
+        first, n = features[feat]
+        if not 1 <= n <= 3:
+            raise SystemExit(f"feature {feat} has {n} rectangles; 1 to 3 are supported")
+        ofs, wts = [], []
+        for x, y, w, h, wt in rects[first:first + n]:
+            if wt != int(wt) or not -128 <= wt <= 127:
+                raise SystemExit(f"weight {wt} is not a small whole number; the detector sums in integers")
+            ofs.append((y * stride + x, y * stride + x + w, (y + h) * stride + x, (y + h) * stride + x + w))
+            wts.append(int(wt))
+        while len(ofs) < 3:
+            ofs.append((0, 0, 0, 0))
+            wts.append(0)
+        if max(max(q) for q in ofs) > 0xFFFF:
+            raise SystemExit("corner offset does not fit in uint16_t")
+        out.append((ofs, wts, thr, l, r))
+    return out
+
+
+def write(out_dir, xml_path, win_w, win_h, stages, stumps, features, rects, stride=STRIDE):
     os.makedirs(out_dir, exist_ok=True)
+    cstumps = compile_stumps(stumps, features, rects, stride)
     lic = "\n".join(" * " + line.rstrip() if line.strip() else " *" for line in license_text(xml_path).splitlines())
     path = os.path.join(out_dir, "cascade_frontalface.c")
     with open(path, "w") as f:
@@ -91,27 +124,34 @@ def write(out_dir, xml_path, win_w, win_h, stages, stumps, features, rects):
  * Original notice of the cascade data:
 {lic}
  */
+/* The face detector runs on the Cortex-M7 (and on the Mac for tests). Both CubeIDE
+   projects compile everything under Common/, so skip this file on the Cortex-M4. */
+#if !defined(CORE_CM4)
+
 #include "vision.h"
 
-static const vj_rect_t rects[{len(rects)}] = {{
+#if VJ_STRIDE != {stride}
+#error "cascade_frontalface.c was generated for another VJ_STRIDE: re-run tools/cascade_to_c.py"
+#endif
+
+/* Per stump: corner offsets (top-left, top-right, bottom-left, bottom-right) of
+   each rectangle, weights (0 = no third rectangle), threshold, left, right. */
+static const vj_stump_t stumps[{len(cstumps)}] = {{
 """)
-        for x, y, w, h, wt in rects:
-            f.write(f"  {{{x}, {y}, {w}, {h}, {f32(wt)}}},\n")
-        f.write(f"}};\n\nstatic const vj_feature_t features[{len(features)}] = {{\n")
-        for first, n in features:
-            f.write(f"  {{{first}, {n}}},\n")
-        f.write(f"}};\n\nstatic const vj_stump_t stumps[{len(stumps)}] = {{\n")
-        for feat, thr, l, r in stumps:
-            f.write(f"  {{{feat}, {f32(thr)}, {f32(l)}, {f32(r)}}},\n")
+        for ofs, wts, thr, l, r in cstumps:
+            o = ", ".join("{" + ", ".join(str(v) for v in q) + "}" for q in ofs)
+            f.write(f"  {{{{{o}}}, {{{wts[0]}, {wts[1]}, {wts[2]}}}, {f32(thr)}, {f32(l)}, {f32(r)}}},\n")
         f.write(f"}};\n\nstatic const vj_stage_t stages[{len(stages)}] = {{\n")
         for first, n, thr in stages:
             f.write(f"  {{{first}, {n}, {f32(thr)}}},\n")
         f.write(f"""}};
 
 const vj_cascade_t vj_frontalface = {{
-  {win_w}, {win_h}, {len(stages)},
-  stages, stumps, features, rects
+  {win_w}, {win_h}, {len(stages)}, {stride},
+  stages, stumps
 }};
+
+#endif /* !CORE_CM4 */
 """)
     return path
 
@@ -125,7 +165,7 @@ def main():
     xml_path = args.xml or default_xml()
     win_w, win_h, stages, stumps, features, rects = parse(xml_path)
     path = write(os.path.normpath(args.out), xml_path, win_w, win_h, stages, stumps, features, rects)
-    size = len(rects) * 8 + len(features) * 4 + len(stumps) * 16 + len(stages) * 12
+    size = len(stumps) * 40 + len(stages) * 8     # sizeof(vj_stump_t), sizeof(vj_stage_t)
     print(f"{os.path.basename(xml_path)}: {len(stages)} stages, {len(stumps)} stumps, "
           f"{len(features)} features, {len(rects)} rects, window {win_w}x{win_h}")
     print(f"-> {path}  (~{size / 1024:.0f} KB of tables)")

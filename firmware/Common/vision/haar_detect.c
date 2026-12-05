@@ -15,32 +15,53 @@
  * Then hits that overlap are merged (groupRectangles, eps = 0.2) and groups
  * with more than min_neighbors hits are kept.
  */
+/* The face detector runs on the Cortex-M7 (and on the Mac for tests). Both CubeIDE
+   projects compile everything under Common/, so skip this file on the Cortex-M4. */
+#if !defined(CORE_CM4)
+
+/* CubeIDE's Debug build compiles everything at -O0, which made the detector ~4x
+   too slow (DESIGN.md 7.7). Optimise just the vision code; fp-contract=off keeps
+   a*b+c as two rounded steps, the same as the Mac build (tools/vision_cli). */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("O2", "fp-contract=off")
+#endif
+
 #include "vision.h"
 #include <math.h>
 
-/* Work buffers (no malloc): pyramid level + its integral images + hits. */
+/* Work buffers (no malloc): pyramid level + its integral images + hits.
+   The integral images always use rows of VJ_STRIDE entries (vision.h). */
 static uint8_t  level[VJ_MAX_W * VJ_MAX_H];
-static uint32_t isum[(VJ_MAX_W + 1) * (VJ_MAX_H + 1)];
-static uint32_t isq [(VJ_MAX_W + 1) * (VJ_MAX_H + 1)];
+static uint32_t isum[VJ_STRIDE * (VJ_MAX_H + 1)];
+static uint32_t isq [VJ_STRIDE * (VJ_MAX_H + 1)];
 static vj_box_t hits[VJ_MAX_HITS];
 static int      label[VJ_MAX_HITS];
 
 static int iround(double v) { return (int)(v >= 0 ? v + 0.5 : v - 0.5); }
 
-/* Sum of a rectangle in an integral image with row stride s. */
-static inline uint32_t rect_sum(const uint32_t *ii, int s, int x, int y, int w, int h)
+/* Sum of one rectangle: p points at the window's top-left entry of an integral
+   image, o holds the rectangle's corner offsets (top-left, top-right,
+   bottom-left, bottom-right). Called ~1.4 million times per photo, so it must
+   be inlined; the pragma above does not switch GCC's inliner back on when the
+   command line says -O0, hence always_inline. */
+static inline __attribute__((always_inline)) uint32_t rect_sum(const uint32_t *p, const uint16_t o[4])
 {
-  return ii[(y + h) * s + (x + w)] - ii[y * s + (x + w)] - ii[(y + h) * s + x] + ii[y * s + x];
+  return p[o[3]] - p[o[1]] - p[o[2]] + p[o[0]];
 }
 
-/* Run the cascade on the window at (x, y) of the current level. */
-static int window_is_face(const vj_cascade_t *c, int x, int y, int stride)
+/* Run the cascade on the window whose top-left corner is at (x, y). */
+static int window_is_face(const vj_cascade_t *c, int x, int y)
 {
+  const uint32_t *ps = isum + y * VJ_STRIDE + x;
+  const uint32_t *pq = isq  + y * VJ_STRIDE + x;
+
   /* Lighting normalisation over the inner (win-2) x (win-2) rectangle. */
   const int nw = c->win_w - 2, nh = c->win_h - 2;
+  const uint16_t inner[4] = { VJ_STRIDE + 1, VJ_STRIDE + 1 + nw,
+                              (1 + nh) * VJ_STRIDE + 1, (1 + nh) * VJ_STRIDE + 1 + nw };
   const double area = (double)nw * nh;
-  double s  = rect_sum(isum, stride, x + 1, y + 1, nw, nh);
-  double sq = rect_sum(isq,  stride, x + 1, y + 1, nw, nh);
+  double s  = rect_sum(ps, inner);
+  double sq = rect_sum(pq, inner);
   double nf = area * sq - s * s;
   nf = (nf > 0.0) ? sqrt(nf) : 1.0;
   const double norm = 1.0 / nf;
@@ -48,17 +69,16 @@ static int window_is_face(const vj_cascade_t *c, int x, int y, int stride)
   for (int si = 0; si < c->n_stages; si++)
   {
     const vj_stage_t *st = &c->stages[si];
+    const vj_stump_t *sp = &c->stumps[st->first_stump];
+    const vj_stump_t *end = sp + st->n_stumps;
     float total = 0.0f;
-    for (int k = 0; k < st->n_stumps; k++)
+    for (; sp < end; sp++)
     {
-      const vj_stump_t   *sp = &c->stumps[st->first_stump + k];
-      const vj_feature_t *ft = &c->features[sp->feature];
-      float v = 0.0f;
-      for (int r = 0; r < ft->n_rects; r++)
-      {
-        const vj_rect_t *rc = &c->rects[ft->first_rect + r];
-        v += rc->weight * (float)rect_sum(isum, stride, x + rc->x, y + rc->y, rc->w, rc->h);
-      }
+      /* Exact integer sum (|v| < 2^24, so (float)v equals summing in float). */
+      int32_t v = sp->weight[0] * (int32_t)rect_sum(ps, sp->ofs[0])
+                + sp->weight[1] * (int32_t)rect_sum(ps, sp->ofs[1]);
+      if (sp->weight[2] != 0)
+        v += sp->weight[2] * (int32_t)rect_sum(ps, sp->ofs[2]);
       total += ((double)v * norm < sp->threshold) ? sp->left : sp->right;
     }
     if (total < st->threshold) return 0;      /* rejected by this stage */
@@ -95,7 +115,7 @@ static int group(int n, int min_neighbors, double eps, vj_box_t *out, int max_ou
 
   /* 2) average box and count per class (classes numbered in first-seen order) */
   static int     cls_of_root[VJ_MAX_HITS];
-  static int64_t ax[VJ_MAX_HITS], ay[VJ_MAX_HITS], aw[VJ_MAX_HITS], ah[VJ_MAX_HITS];
+  static int32_t ax[VJ_MAX_HITS], ay[VJ_MAX_HITS], aw[VJ_MAX_HITS], ah[VJ_MAX_HITS];  /* <= 2048 x 160 */
   static int     cnt[VJ_MAX_HITS];
   static vj_box_t avg[VJ_MAX_HITS];
   int ncls = 0;
@@ -147,7 +167,7 @@ int vj_detect(const vj_cascade_t *c, const uint8_t *img, int w, int h,
   int max_w = p->max_size > 0 ? p->max_size : w;
   int max_h = p->max_size > 0 ? p->max_size : h;
 
-  if (w > VJ_MAX_W || h > VJ_MAX_H) return 0;
+  if (w > VJ_MAX_W || h > VJ_MAX_H || c->stride != VJ_STRIDE) return 0;
 
   for (double f = 1.0; ; f *= p->scale_factor)
   {
@@ -158,16 +178,15 @@ int vj_detect(const vj_cascade_t *c, const uint8_t *img, int w, int h,
     if (win_w < p->min_size || win_h < p->min_size) continue;
 
     vj_resize(img, w, h, level, lw, lh);
-    vj_integral(level, lw, lh, isum, isq);
+    vj_integral(level, lw, lh, VJ_STRIDE, isum, isq);
     scales++;
 
     const int step = (f >= 2.0) ? 1 : 2;
-    const int stride = lw + 1;
     for (int y = 0; y + c->win_h <= lh; y += step)
       for (int x = 0; x + c->win_w <= lw; x += step)
       {
         windows++;
-        if (window_is_face(c, x, y, stride) && nhits < VJ_MAX_HITS)
+        if (window_is_face(c, x, y) && nhits < VJ_MAX_HITS)
         {
           hits[nhits].x = (int16_t)iround(x * f);
           hits[nhits].y = (int16_t)iround(y * f);
@@ -181,3 +200,5 @@ int vj_detect(const vj_cascade_t *c, const uint8_t *img, int w, int h,
   if (stats) { stats->raw_hits = nhits; stats->windows = windows; stats->scales = scales; }
   return group(nhits, p->min_neighbors, 0.2, out, max_out);
 }
+
+#endif /* !CORE_CM4 */

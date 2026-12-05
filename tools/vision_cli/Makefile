@@ -2,7 +2,7 @@
 # Usage: make -C tools/vision_cli        (needs the generated cascade_frontalface.c)
 VISION := ../../firmware/Common/vision
 CC     ?= cc
-CFLAGS := -std=c99 -O2 -Wall -Wextra -Wno-unused-parameter -I$(VISION)
+CFLAGS := -std=c99 -O2 -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -I$(VISION)
 SRC    := vision_cli.c $(VISION)/equalize.c $(VISION)/integral.c $(VISION)/resize.c \
           $(VISION)/haar_detect.c $(VISION)/cascade_frontalface.c
 

@@ -67,10 +67,6 @@ typedef struct {
     volatile uint32_t     detect_cycles[NUM_SLOTS];
     volatile uint32_t     classify_cycles[NUM_SLOTS];
 
-    /* M6 check: CRC-32 (= zlib.crc32) of each 160x120 slot as the M7 read it.
-     * The M4 reports it as "SUM <slot> <crc>"; the Mac compares it with a DUMP
-     * of the slot, which proves the M7 sees exactly the bytes the M4 wrote. */
-    volatile uint32_t     slot_crc[NUM_SLOTS];
 } shared_ctrl_t;
 
 #define SHARED_CTRL   ((shared_ctrl_t *) SHARED_CTRL_ADDR)

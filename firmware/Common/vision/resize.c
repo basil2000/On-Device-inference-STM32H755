@@ -4,6 +4,17 @@
  *   clamped at the borders, weights in 11-bit fixed point.
  * Used to build the image pyramid of the detector (and later the 64x64 crop).
  */
+/* The face detector runs on the Cortex-M7 (and on the Mac for tests). Both CubeIDE
+   projects compile everything under Common/, so skip this file on the Cortex-M4. */
+#if !defined(CORE_CM4)
+
+/* CubeIDE's Debug build compiles everything at -O0, which made the detector ~4x
+   too slow (DESIGN.md 7.7). Optimise just the vision code; fp-contract=off keeps
+   a*b+c as two rounded steps, the same as the Mac build (tools/vision_cli). */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("O2", "fp-contract=off")
+#endif
+
 #include "vision.h"
 
 #define COEF_BITS  11
@@ -31,6 +42,15 @@ void vj_resize(const uint8_t *src, int sw, int sh, uint8_t *dst, int dw, int dh)
   const float sx = (float)sw / (float)dw;
   const float sy = (float)sh / (float)dh;
 
+  /* The column mapping is the same for every row: work it out once. */
+  static int xs0[VJ_MAX_W], xs1[VJ_MAX_W], xw[VJ_MAX_W];
+  if (dw > VJ_MAX_W) return;
+  for (int x = 0; x < dw; x++)
+  {
+    map_axis(x, sw, sx, &xs0[x], &xw[x]);
+    xs1[x] = (xs0[x] + 1 < sw) ? xs0[x] + 1 : xs0[x];
+  }
+
   for (int y = 0; y < dh; y++)
   {
     int y0, wy;
@@ -41,10 +61,7 @@ void vj_resize(const uint8_t *src, int sw, int sh, uint8_t *dst, int dw, int dh)
 
     for (int x = 0; x < dw; x++)
     {
-      int x0, wx;
-      map_axis(x, sw, sx, &x0, &wx);
-      int x1 = (x0 + 1 < sw) ? x0 + 1 : x0;
-
+      const int x0 = xs0[x], x1 = xs1[x], wx = xw[x];
       int top = r0[x0] * (COEF_ONE - wx) + r0[x1] * wx;   /* 11-bit scaled */
       int bot = r1[x0] * (COEF_ONE - wx) + r1[x1] * wx;
       int v   = top * (COEF_ONE - wy) + bot * wy;         /* 22-bit scaled */
@@ -52,3 +69,5 @@ void vj_resize(const uint8_t *src, int sw, int sh, uint8_t *dst, int dw, int dh)
     }
   }
 }
+
+#endif /* !CORE_CM4 */

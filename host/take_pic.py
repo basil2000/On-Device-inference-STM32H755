@@ -129,31 +129,50 @@ def send_with_retry(ser, slot, data, on_chunk=None):
             raise
 
 
-def wait_job_result(ser, timeout_s=6.0):
-    """After the 6th photo the board hands the job to the M7 and then sends one
-    "SUM <slot> <crc32>" line per slot (M6; FACE / RESULT lines come with the
-    CNN). Returns ({slot: crc_hex}, None) or (None, error text)."""
-    sums = {}
+def wait_job_result(ser, timeout_s=10.0):
+    """After the 6th photo the board hands the job to the M7, which finds the face
+    in each 160x120 slot. The board then sends (DESIGN.md 6.2):
+        FACE <slot> <x> <y> <w> <h>   or   FACE <slot> NONE     (6 lines)
+        TIME <slot> <microseconds>                               (6 lines)
+    Returns ({"faces": {slot: (x, y, w, h) or None}, "us": {slot: us}}, None)
+    or (None, error text)."""
+    faces, us = {}, {}
     deadline = time.monotonic() + timeout_s
-    while len(sums) < NUM_PHOTOS:
+    while len(faces) < NUM_PHOTOS or len(us) < NUM_PHOTOS:
         left = deadline - time.monotonic()
-        line = protocol.wait_reply(ser, lambda l: l.startswith(("SUM ", "ERR")), max(left, 0))
+        line = protocol.wait_reply(ser, lambda l: l.startswith(("FACE ", "TIME ", "ERR")), max(left, 0))
         if line is None:
             return None, "no result from the board"
         if line.startswith("ERR"):
             return None, f"board: {line}"
-        _, slot, crc = line.split()
-        sums[int(slot)] = crc
-    return sums, None
+        p = line.split()
+        if p[0] == "FACE":
+            faces[int(p[1])] = None if p[2] == "NONE" else tuple(int(v) for v in p[2:6])
+        else:
+            us[int(p[1])] = int(p[2])
+    return {"faces": faces, "us": us}, None
 
 
-def print_job_result(sums, err):
+def print_job_result(res, err):
     if err:
         print(f"Processing failed: {err}")
         return
-    print("M7 processed the 6 slots (CRC-32 of each 160x120 slot):")
-    for slot in sorted(sums):
-        print(f"  SUM {slot} {sums[slot]}")
+    print("M7 face detection (box in the 160x120 slot, time on the M7):")
+    for slot in sorted(res["faces"]):
+        box = res["faces"][slot]
+        where = "no face" if box is None else "x={} y={} w={} h={}".format(*box)
+        print(f"  photo {slot + 1}: {where:28s} {res['us'][slot] / 1000:6.1f} ms")
+
+
+def box_on_photo(box, photo_w, photo_h):
+    """Map a box from the 160x120 slot back onto the original photo: the board
+    keeps the 4:3 centre crop of the photo and scales it to 160x120."""
+    if photo_w * 3 >= photo_h * 4:
+        ch = photo_h; cw = photo_h * 4 // 3; x0 = (photo_w - cw) // 2; y0 = 0
+    else:
+        cw = photo_w; ch = photo_w * 3 // 4; y0 = (photo_h - ch) // 2; x0 = 0
+    x, y, w, h = box
+    return (x0 + x * cw / 160, y0 + y * ch / 120, w * cw / 160, h * ch / 120)
 
 
 def describe_end(reason, line):
@@ -182,9 +201,9 @@ def send_files(port, paths):
             send_one_file(ser, slot, path)
         print(f"Done: {len(paths)} photo(s) in {time.monotonic() - total_t0:.1f} s")
         if len(paths) == NUM_PHOTOS:
-            sums, err = wait_job_result(ser)
-            print_job_result(sums, err)
-            board_finished = sums is not None   # the board leaves the session by itself
+            res, err = wait_job_result(ser)
+            print_job_result(res, err)
+            board_finished = res is not None    # the board leaves the session by itself
     finally:
         if not board_finished:
             close_session(ser)
@@ -338,11 +357,16 @@ class BatchSender(threading.Thread):
                   f"{time.monotonic() - t0:.1f} s -> board: {ack}")
 
 
-def thumbnails(photos, status, sent):
+def thumbnails(photos, status, sent, faces=None):
     """The captured photos in a 3x2 grid (mirrored, like the preview) with a status bar.
-    Photos already stored on the board get a green frame."""
+    Photos already stored on the board get a green frame; faces found by the
+    board (if given) are drawn as yellow boxes."""
     tiles = []
     for i, img in enumerate(photos):
+        if faces is not None and faces.get(i):
+            img = img.copy()
+            x, y, w, h = (int(round(v)) for v in box_on_photo(faces[i], img.shape[1], img.shape[0]))
+            cv2.rectangle(img, (x, y), (x + w, y + h), (0, 255, 255), 8)
         t = cv2.resize(cv2.flip(img, 1), (320, 180))
         color = (0, 200, 0) if i < sent else (80, 80, 80)
         cv2.rectangle(t, (0, 0), (319, 179), color, 4)
@@ -371,6 +395,7 @@ def camera_session(args):
     cap = None
     stored = 0
     board_finished = False
+    faces = None
     try:
         # --- 1) camera: settle ~1 s while you look at it, then a burst of 6 ---
         cap = open_camera(args)
@@ -419,13 +444,18 @@ def camera_session(args):
             print(f"All {NUM_PHOTOS} photos stored on the board")
             cv2.imshow(win, thumbnails(photos, "Board is processing the 6 photos...", stored))
             cv2.waitKey(1)
-            sums, err = wait_job_result(ser)
-            print_job_result(sums, err)
-            board_finished = sums is not None
-            msg = "Board processed all 6 photos" if sums else f"Processing failed: {err}"
+            res, err = wait_job_result(ser)
+            print_job_result(res, err)
+            board_finished = res is not None
+            faces = res["faces"] if res else None
+            if res:
+                found = sum(1 for b in faces.values() if b)
+                msg = f"Board found a face in {found} of 6 photos"
+            else:
+                msg = f"Processing failed: {err}"
         print(msg)
-        cv2.imshow(win, thumbnails(photos, msg, stored))
-        cv2.waitKey(2500)                     # leave the result on screen briefly
+        cv2.imshow(win, thumbnails(photos, msg, stored, faces))
+        cv2.waitKey(4000)                     # leave the result on screen briefly
         return 0 if stored == NUM_PHOTOS else 1
     finally:
         if cap is not None:

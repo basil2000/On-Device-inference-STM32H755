@@ -218,10 +218,10 @@ the M4 could not keep up with the JPEG codec interrupt.
 
 | Region | Address | Size | Contents |
 |--------|---------|------|----------|
-| Flash bank 1 | 0x0800_0000 | 1 MB | M7 code + Haar cascade tables (~100–150 KB) + CNN weights (~20–40 KB) |
+| Flash bank 1 | 0x0800_0000 | 1 MB | M7 code + Haar cascade tables (~114 KB) + CNN weights (~20–40 KB) |
 | Flash bank 2 | 0x0810_0000 | 1 MB | M4 code |
-| DTCM | 0x2000_0000 | 128 KB | M7 stack + CNN activations |
-| AXI SRAM | 0x2400_0000 | 512 KB | M7 vision buffers (~183 KB) |
+| DTCM | 0x2000_0000 | 128 KB | not used yet (planned: CNN activations) |
+| AXI SRAM | 0x2400_0000 | 512 KB | M7 variables, stack and vision buffers (~290 KB, see 5.2) |
 | **SRAM1** | 0x3000_0000 | 128 KB | **6 image slots** (6 × 19 200 B = 115 200 B), shared with M7 |
 | SRAM2 | 0x3002_0000 | 128 KB | M4 private: UART ring, chunk buffers, shrink accumulators, stack |
 | SRAM3 | 0x3004_0000 | 32 KB | M4: JPEG decoder output buffers |
@@ -238,9 +238,12 @@ the M4 could not keep up with the JPEG codec interrupt.
 | Crop/scale lookup tables (`xmap`, `ymap`) | SRAM2 | ~4.2 KB |
 | M4 stack + data | SRAM2 | ~16 KB |
 | JPEG output buffers (2 × 12 288 B) | SRAM3 | 24.6 KB |
-| M7 vision buffers (equalised frame, integral images, crop) | AXI SRAM | ~183 KB |
-| CNN activations + M7 stack | DTCM | ~40 KB |
-| **Total** | | **≈ 450 KB of ~1 MB** |
+| M7 vision buffers: 2 integral images with 161-entry rows (156 KB), hit list + grouping arrays for up to 2048 hits (90 KB), pyramid level (19 KB), copy of the slot (19 KB) | AXI SRAM | ~286 KB |
+| CNN activations | DTCM | ~40 KB |
+| **Total** | | **≈ 570 KB of ~1 MB** |
+
+The hit list is sized generously (a 160×120 photo gives about 100 raw hits); it can
+shrink if the CNN needs the room.
 
 The accumulator limit is 15 × 15 source pixels per output pixel, so 225 × 255 = 57 375
 fits in u16. That covers photos up to 2400×1800 after the 4:3 crop.
@@ -298,9 +301,6 @@ typedef struct {
     volatile int8_t       score_q[NUM_SLOTS];
     volatile uint32_t     detect_cycles[NUM_SLOTS];
     volatile uint32_t     classify_cycles[NUM_SLOTS];
-    /* M6 check: CRC-32 (= zlib.crc32) of each slot as the M7 read it; the M4 reports
-       it as "SUM <slot> <crc>" and the Mac compares it with a DUMP of the slot */
-    volatile uint32_t     slot_crc[NUM_SLOTS];
 } shared_ctrl_t;
 #define SHARED_CTRL  ((shared_ctrl_t *) 0x38000000UL)   /* the M7 clears it before waking the M4 */
 ```
@@ -351,9 +351,9 @@ Every frame has the same layout:
 | `ACK <slot> <W>x<H>` | Photo fully decoded, shrunk and stored (reports original size) |
 | `NAK <slot> <seq\|-> <reason>` | Rejected. Reasons: `CRC`, `SEQ`, `HDR`, `TIMEOUT`, `NOT_ARMED`, `BUSY`, `FORMAT` (e.g. progressive), `TOO_LARGE`, `JPEG` (decode error), `FILECRC`, `EMPTY` (DUMP of a slot with no photo) |
 | `DUMP <slot> 19200` + raw bytes | Debug image readback |
-| `FACE <slot> <x> <y> <w> <h> <score>` / `FACE <slot> NONE` | Detection result per photo |
+| `FACE <slot> <x> <y> <w> <h> <score>` / `FACE <slot> NONE` | Detection result per photo, box in 160×120 coordinates; 6 lines after the job. Until the CNN exists (M10) the line has no `<score>`. |
 | `RESULT <MATCH\|NO_MATCH> <yes>/6` | Final decision |
-| `SUM <slot> <crc32 hex>` | M6 check (until FACE / RESULT exist): CRC-32 of the slot as the M7 read it; 6 lines after the job |
+| `TIME <slot> <µs>` | M7 time for the photo (DWT cycle counter / 400); 6 lines after the FACE lines |
 | `CANCELLED` / `ERR <reason>` | Session ended early |
 
 ### 6.3 Rules
@@ -634,9 +634,11 @@ stateDiagram-v2
 | 9 | PUBLISH | — | `status=DONE`, `__DMB()`, ring HSEM 2 | WAIT_JOB |
 
 Implementation notes (`CM7/Core/Src/job_fsm.c`):
-- **M6 version:** PROCESS computes the CRC-32 of each slot (`slot_crc[i]`, time in
-  `detect_cycles[i]`) instead of FSM-7; INIT / SELF_TEST / DECIDE are added with the
-  detector and the CNN. Measured: ~763 µs per slot, 6 ms for the whole job.
+- **M8 version:** PROCESS runs EQUALIZE, DETECT and GROUP of FSM-7 on each slot and keeps
+  the largest face (`box[i]`, time in `detect_cycles[i]`); CROP / CLASSIFY, INIT /
+  SELF_TEST and DECIDE come with the CNN. Each slot is first copied into M7 memory (AXI
+  SRAM, cached), because the detector reads the image many times. (M6 checked the
+  hand-over with a CRC-32 of each slot: ~763 µs per slot.)
 - The M7 enables the **D2 SRAM1 clock** before reading the slots.
 - WAIT_JOB sleeps with `WFI`. `HAL_DBGMCU_EnableDBGSleepMode()` keeps the debug clocks
   running in sleep; without it the programmer / debugger cannot reach the M7.
@@ -666,7 +668,7 @@ stateDiagram-v2
 |-------|--------------|---------------------|
 | EQUALIZE | Histogram → lookup table remap. Evens out lighting. | < 1 ms |
 | INTEGRAL | `ii` and `ii_sq` in one pass, so any rectangle sum takes 4 reads | < 1 ms |
-| DETECT | Viola-Jones sliding window (below) | ~10–80 ms (**measure**) |
+| DETECT | Viola-Jones sliding window (below) | **measured ~99 ms** (M8, see below) |
 | GROUP | Merge overlapping hits, keep the biggest group (≥ 3 hits) | < 1 ms |
 | CROP | Expand box 15 %, bilinear resize to 64×64 | < 1 ms |
 | NORMALIZE | Equalise crop, u8 → int8 (`x − 128`) | < 1 ms |
@@ -676,7 +678,8 @@ stateDiagram-v2
 way OpenCV 4 `CascadeClassifier::detectMultiScale` works, so the boxes can be checked against it)
 ```
 model: OpenCV haarcascade_frontalface_default (24x24 window, 25 stages, 2913 stumps),
-       converted to C tables by tools/cascade_to_c.py (~107 KB of flash)
+       converted to C tables by tools/cascade_to_c.py (~114 KB of flash); each stump
+       carries its 2-3 rectangles as integral-image corner offsets (rows of 161 entries)
 equalise the 160x120 image (same algorithm as cv::equalizeHist)
 for factor f = 1, 1.1, 1.1^2, ...:                 # image pyramid
     window = round(24 f); skip if < min_size (24), stop when larger than the image
@@ -700,8 +703,38 @@ both. ~3.7 ms per image on the Mac. OpenCV 5 dropped the Haar detector and its m
 so the reference runs in a separate OpenCV 4 environment (`.venv-cv4`,
 `tools/requirements-ref.txt`).
 
+**Measured on the M7 (milestone M8, `tools/check_board_detector.py`):** the board's boxes for
+6 photos are identical to the Mac's on the same slot pixels (read back with DUMP). Time per
+160×120 photo (about 19 000 windows, 655 000 stumps, 1.36 million rectangle sums):
+
+| Version | ms per photo | What changed |
+|---------|-------------:|--------------|
+| CubeIDE Debug build | 575 | everything compiled at `-O0` (no optimisation) |
+| `#pragma GCC optimize("O2")` in the vision files | 213 | optimised, but `rect_sum` was still a real function call |
+| + `always_inline` on `rect_sum` | 190 | the call is gone; still ~115 cycles per stump |
+| + precomputed corner offsets, integer sums | **99** | ~60 cycles per stump; the Mac version went from 3.8 to 2.4 ms |
+
+- The first rows are about **how** the code is compiled: the Debug configuration builds the
+  M7 at `-O0`. The pragma optimises only `Common/vision`, so the rest stays easy to debug,
+  and it lives in the source files, so CubeMX cannot undo it. `fp-contract=off` stops GCC
+  from fusing `a*b + c` into one instruction (it rounds differently), on the board and on
+  the Mac, so both compute the same floats.
+- The last row is about **what** the loop does. Before, each rectangle meant: stump ->
+  feature -> rectangle (three table lookups), then `y * stride + x` for 4 corners. Now the
+  integral images always have rows of 161 entries (`VJ_STRIDE`), so
+  `tools/cascade_to_c.py` works out each rectangle's 4 corner offsets once, and a rectangle
+  sum is 4 loads. All weights of this cascade are whole numbers (-1, 2, 3), so the feature
+  is summed in integers; the sum is below 2^24, so this gives exactly the float the old
+  code computed. Checked: the old and new code give the same boxes, window counts and
+  raw hit counts on 64 photos + 6 noise images at scale factors 1.1 and 1.2.
+- Ruled out: the caches are on (`SCB->CCR`), the flash has the right 2 wait states, and
+  moving the integral image into DTCM made it slightly slower (198 ms), so the time was
+  spent on instructions, not waiting for memory.
+- Still possible if the CNN needs more time: scale factor 1.2 (about half the pyramid
+  levels; boxes then differ slightly from the 1.1 reference).
+
 **Why classical CV instead of a second neural network:** it's explainable C code (~400 lines),
-needs about 180 KB of RAM, and shows real image processing on the MCU. A CNN detector
+needs about 290 KB of RAM, and shows real image processing on the MCU. A CNN detector
 (e.g. BlazeFace from the ST Model Zoo) is a stretch-goal comparison.
 
 ---
@@ -755,6 +788,9 @@ stateDiagram-v2
   (*System Settings → Privacy & Security → Camera*).
 - Face boxes come back in 160×120 coordinates. The Mac maps them back (× scale + crop
   offset) to draw them on the original photo.
+- **M8 version:** until the CNN exists there is no score and no RESULT line;
+  WAIT_RESULT ends once all 6 FACE and 6 TIME lines have arrived. The script prints the box
+  and M7 time per photo and draws the boxes (yellow) on the thumbnails.
 - Fallback: `--files a.jpg b.jpg …` sends existing JPEG files instead of using the webcam.
 
 ---
@@ -852,7 +888,7 @@ course proj/
 │   ├── Common/
 │   │   ├── Inc/shared.h               # memory map, shared structs, HSEM IDs
 │   │   └── vision/                    # portable C99 (also builds on the Mac)
-│   │       ├── vision.h               # API + cascade table types
+│   │       ├── vision.h               # API + cascade table types (VJ_STRIDE)
 │   │       ├── equalize.c  integral.c  haar_detect.c  resize.c
 │   │       └── cascade_frontalface.c  # generated by tools/cascade_to_c.py
 │   ├── CM4/STM32H755ZITX_FLASH.ld     # M4 RAM = SRAM2 only, .sram3 = codec output (5.1)
@@ -876,6 +912,7 @@ course proj/
 │   ├── cascade_to_c.py                # OpenCV XML → C arrays
 │   ├── vision_cli/                    # Mac build of Common/vision (Makefile + vision_cli.c)
 │   ├── test_detector.py               # our detector vs OpenCV, IoU per photo (M7)
+│   ├── check_board_detector.py        # board boxes vs Mac boxes on the same slots + M7 time (M8)
 │   └── requirements-ref.txt           # OpenCV 4 reference environment (.venv-cv4)
 ├── host/
 │   ├── take_pic.py                    # FSM-8: webcam capture → JPEG → sender
@@ -902,9 +939,9 @@ course proj/
 | M3 | Serial PING | `take_pic.py --ping` gets `PONG`. Button sends `ARMED`. |
 | M4 | Chunked transfer | A `take_pic.py` JPEG is sent in chunks. The board's whole-file CRC matches the Mac's. (No decoding yet.) |
 | M5 | JPEG decode + shrink | Board decodes and shrinks one photo. `dump_slot.py` shows it, and it matches `shrink.py` (mean abs. difference ≤ 2 grey levels). |
-| M6 | Full 6-photo session | `take_pic.py` burst of 6 → 6 slots filled → M7 checksums each slot → 6 `SUM` lines that equal the CRC-32 of a `DUMP` of each slot |
+| M6 | Full 6-photo session | `take_pic.py` burst of 6 → 6 slots filled → M7 checksums each slot → 6 `SUM` lines that equal the CRC-32 of a `DUMP` of each slot (SUM was replaced by FACE / TIME in M8) |
 | M7 | Vision lib on Mac | `vision_cli` boxes match OpenCV `detectMultiScale` (IoU ≥ 0.7) on 50 images |
-| M8 | Detector on M7 | Board boxes = Mac boxes (±1 px). DETECT time measured. |
+| M8 | Detector on M7 | Board boxes = Mac boxes (±1 px) (`tools/check_board_detector.py`). DETECT time measured. |
 | M9 | Classifier trained | ≥ 95 % validation accuracy, confusion matrix recorded |
 | M10 | Classifier on M7 | X-CUBE-AI golden test passes. CLASSIFY time measured. |
 | M11 | Integration | Green blink for the user, red for others / no face |

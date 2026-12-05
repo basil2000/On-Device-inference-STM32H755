@@ -4,6 +4,17 @@
  * Evens out lighting: the darkest used grey level becomes 0, the rest are
  * spread over 0..255 by their cumulative count.
  */
+/* The face detector runs on the Cortex-M7 (and on the Mac for tests). Both CubeIDE
+   projects compile everything under Common/, so skip this file on the Cortex-M4. */
+#if !defined(CORE_CM4)
+
+/* CubeIDE's Debug build compiles everything at -O0, which made the detector ~4x
+   too slow (DESIGN.md 7.7). Optimise just the vision code; fp-contract=off keeps
+   a*b+c as two rounded steps, the same as the Mac build (tools/vision_cli). */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("O2", "fp-contract=off")
+#endif
+
 #include "vision.h"
 
 void vj_equalize(const uint8_t *src, uint8_t *dst, int n)
@@ -36,3 +47,5 @@ void vj_equalize(const uint8_t *src, uint8_t *dst, int n)
 
   for (int k = 0; k < n; k++) dst[k] = lut[src[k]];
 }
+
+#endif /* !CORE_CM4 */

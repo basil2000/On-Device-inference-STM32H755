@@ -5,10 +5,11 @@
   *
   *  BOOT -> READY -> WAIT_JOB -> PREPARE -> PROCESS (x6) -> PUBLISH -> WAIT_JOB
   *
-  *  M6 version: PROCESS computes the CRC-32 of each 160x120 slot instead of
-  *  running the vision pipeline (FSM-7), and there is no INIT/SELF_TEST of the
-  *  cascade + CNN yet and no DECIDE (decision stays DEC_NONE). Those are added
-  *  with the detector and the classifier.
+  *  M8 version: PROCESS runs the first stages of FSM-7 on each 160x120 slot:
+  *  copy the slot into M7 memory, EQUALIZE, DETECT + GROUP (Viola-Jones,
+  *  Common/vision), keep the largest face. CROP / CLASSIFY, the INIT /
+  *  SELF_TEST of the CNN and DECIDE (decision stays DEC_NONE) come with the
+  *  classifier.
   *
   *  Cache coherency (DESIGN.md 5.3): the M7 has a data cache, the M4 does not.
   *  - SRAM4 (the mailbox, SHARED_CTRL) is made non-cacheable with the MPU, so
@@ -21,32 +22,48 @@
 #include "job_fsm.h"
 #include "main.h"
 #include "../../../Common/Inc/shared.h"
+#include "../../../Common/vision/vision.h"
+#include <string.h>
 
 static volatile uint8_t job_pending;   /* set by the HSEM interrupt */
-static uint32_t crc_table[256];
 
-/* ---------------- CRC-32 (IEEE, = zlib.crc32), table-driven ---------------- */
-static void crc_init(void)
-{
-  for (uint32_t n = 0; n < 256U; n++)
-  {
-    uint32_t c = n;
-    for (int k = 0; k < 8; k++)
-    {
-      c = (c & 1U) ? (0xEDB88320UL ^ (c >> 1)) : (c >> 1);
-    }
-    crc_table[n] = c;
-  }
-}
+/* Working copy of one slot in M7 memory (AXI SRAM, cached): the detector reads
+   the image many times, and SRAM1 (D2 domain) is slow to reach from the M7. */
+static uint8_t frame[FRAME_BYTES] __attribute__((aligned(32)));
 
-static uint32_t crc32_sw(const uint8_t *p, uint32_t n)
+/* Same settings as the Mac test (tools/test_detector.py, DESIGN.md 7.7). */
+static const vj_params_t det_params = { 1.1f, 3, 24, 0 };
+
+/* EQUALIZE, DETECT + GROUP on slot i; store the largest face (or found = 0). */
+static void detect_slot(uint32_t i)
 {
-  uint32_t c = 0xFFFFFFFFUL;
-  while (n--)
+  vj_box_t boxes[16];
+  int n;
+
+  memcpy(frame, (const void *)FRAME_STORE->px[i], FRAME_BYTES);
+  vj_equalize(frame, frame, FRAME_BYTES);
+  n = vj_detect(&vj_frontalface, frame, FRAME_W, FRAME_H, &det_params, boxes, 16, NULL);
+
+  int best = -1, best_area = 0;
+  for (int k = 0; k < n; k++)
   {
-    c = crc_table[(c ^ *p++) & 0xFFU] ^ (c >> 8);
+    int area = boxes[k].w * boxes[k].h;
+    if (area > best_area) { best_area = area; best = k; }
   }
-  return c ^ 0xFFFFFFFFUL;
+  if (best >= 0)
+  {
+    SHARED_CTRL->box[i].found = 1;
+    SHARED_CTRL->box[i].x = (uint8_t)boxes[best].x;
+    SHARED_CTRL->box[i].y = (uint8_t)boxes[best].y;
+    SHARED_CTRL->box[i].w = (uint8_t)boxes[best].w;
+    SHARED_CTRL->box[i].h = (uint8_t)boxes[best].h;
+  }
+  else
+  {
+    SHARED_CTRL->box[i].found = 0;
+    SHARED_CTRL->box[i].x = SHARED_CTRL->box[i].y = 0;
+    SHARED_CTRL->box[i].w = SHARED_CTRL->box[i].h = 0;
+  }
 }
 
 /* ---------------- setup ---------------- */
@@ -91,7 +108,6 @@ void job_init(void)
   HAL_DBGMCU_EnableDBGSleepMode();
 
   __HAL_RCC_D2SRAM1_CLK_ENABLE();     /* the slots are in SRAM1 (D2 domain) */
-  crc_init();
 
   /* Be interrupted when the M4 releases HSEM_JOB ("6 photos are ready"). */
   __HAL_HSEM_CLEAR_FLAG(__HAL_HSEM_SEMID_TO_MASK(HSEM_JOB));
@@ -123,7 +139,7 @@ static void run_job(void)
     {
       uint32_t t0 = DWT->CYCCNT;
       SCB_InvalidateDCache_by_Addr((void *)FRAME_STORE->px[i], FRAME_BYTES);
-      SHARED_CTRL->slot_crc[i]      = crc32_sw(FRAME_STORE->px[i], FRAME_BYTES);
+      detect_slot(i);
       SHARED_CTRL->detect_cycles[i] = DWT->CYCCNT - t0;
     }
     SHARED_CTRL->decision  = DEC_NONE;   /* DECIDE (row 8) comes with the CNN */

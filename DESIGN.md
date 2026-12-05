@@ -290,7 +290,7 @@ Every frame has the same layout:
 | 4 | SEQ | 2 | chunk number (u16 LE), 0 for other types |
 | 6 | LEN | 2 | payload length (u16 LE), ≤ 4096 |
 | 8 | PAYLOAD | LEN | |
-| 8+LEN | CRC32 | 4 | CRC-32 (IEEE, = Python `zlib.crc32`) over bytes 2 … 7+LEN |
+| 8+LEN | CRC32 | 4 | CRC-32 (IEEE, = Python `zlib.crc32`) over bytes 2 … 7+LEN, u32 LE |
 
 | TYPE | Name | Payload |
 |------|------|---------|

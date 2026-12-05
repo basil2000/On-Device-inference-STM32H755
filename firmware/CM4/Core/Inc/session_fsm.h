@@ -12,7 +12,10 @@
 /* Sends READY and enters IDLE. */
 void session_init(void);
 
-/* Handles EV_BTN, EV_FRAME and EV_FRAME_BAD. */
+/* Handles EV_BTN, EV_FRAME, EV_FRAME_BAD, EV_PHOTO_OK and EV_PHOTO_FAIL. */
 void session_on_event(const event_t *ev);
+
+/* Call regularly with HAL_GetTick(): photo gap and session timeouts. */
+void session_tick(uint32_t now_ms);
 
 #endif /* SESSION_FSM_H */

@@ -373,6 +373,7 @@ stateDiagram-v2
     PROC_WAIT --> SHOW_RESULT : EV_RESULT [DONE] / send FACE lines + RESULT
     PROC_WAIT --> ERROR : EV_RESULT [ERROR] or 5 s timeout
     PROC_WAIT --> PROC_WAIT : photo frame / NAK BUSY
+    PROC_WAIT --> PROC_WAIT : EV_BTN / ignored
 
     SHOW_RESULT --> IDLE : 5 s elapsed
     SHOW_RESULT --> ARMED : EV_BTN / new session
@@ -395,9 +396,10 @@ stateDiagram-v2
 | 12 | PROC_WAIT | EV_RESULT | DONE | send 6 × `FACE …` + `RESULT …`, LED ← decision | SHOW_RESULT |
 | 13 | PROC_WAIT | EV_RESULT / EV_TICK | ERROR or t > 5 s | send `ERR PROC` | ERROR |
 | 14 | PROC_WAIT | PHOTO_* frame | — | send `NAK <slot> - BUSY` | PROC_WAIT |
-| 15 | SHOW_RESULT | EV_TICK | t > 5 s | — | IDLE |
-| 16 | SHOW_RESULT | EV_BTN | — | same as #4 | ARMED |
-| 17 | ERROR | EV_TICK / EV_BTN | t > 3 s or button | — | IDLE |
+| 15 | PROC_WAIT | EV_BTN | — | ignored: the M7 job always runs to completion (≤ 6 × 150 ms, NFR-3) | PROC_WAIT |
+| 16 | SHOW_RESULT | EV_TICK | t > 5 s | — | IDLE |
+| 17 | SHOW_RESULT | EV_BTN | — | same as #4 | ARMED |
+| 18 | ERROR | EV_TICK / EV_BTN | t > 3 s or button | — | IDLE |
 
 ---
 

@@ -76,3 +76,98 @@ def read_line(ser, timeout_s):
             return line
         buf += b
     return None   # partial line (if any) stays in _partial for the next call
+
+
+# ---------------------------------------------------------------------------
+# Sending one photo (DESIGN.md 6.3 rules, FSM-8 SEND_START / SEND_CHUNK / SEND_END)
+# ---------------------------------------------------------------------------
+class NotArmed(Exception):
+    """Board replied NAK ... NOT_ARMED: the blue button has to be pressed first."""
+
+
+class PhotoFailed(Exception):
+    """The photo failed; .reason is the NAK reason (FILECRC, TIMEOUT, ...)."""
+    def __init__(self, reason, line=None):
+        super().__init__(f"{reason}: {line}")
+        self.reason = reason
+        self.line = line
+
+
+def wait_reply(ser, accept, timeout_s, log=None):
+    """Read lines until accept(line) is true; return that line, or None after
+    timeout_s. Lines that don't match (e.g. a late reply to an earlier resend)
+    are skipped, and passed to log() if given."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        line = read_line(ser, left)
+        if line is None:
+            return None
+        if accept(line):
+            return line
+        if log:
+            log(f"(skipped: {line})")
+
+
+def send_photo(ser, slot, data, tries=3, reply_timeout=1.0, on_chunk=None, log=None):
+    """Send one JPEG as PHOTO_START, PHOTO_CHUNKs, PHOTO_END with stop-and-wait.
+
+    Returns the board's 'ACK <slot> <W>x<H>' line.
+    Raises NotArmed, or PhotoFailed(reason) (the caller may resend the whole photo)."""
+    s = str(slot)
+
+    def nak_reason(line):
+        return line.split()[-1]
+
+    # --- PHOTO_START: payload = total size (u32 LE) ---
+    start = build_frame(PHOTO_START, slot, 0, struct.pack("<I", len(data)))
+    for _ in range(tries):
+        ser.write(start)
+        line = wait_reply(ser, lambda l: l in (f"START_OK {s}",)
+                          or l.startswith((f"ACK {s} ", f"NAK {s} ")), reply_timeout, log)
+        if line is None:
+            continue                                  # no reply: resend START
+        if line.startswith("START_OK"):
+            break
+        if line.startswith("ACK"):
+            return line                               # already stored on the board
+        if line.endswith("NOT_ARMED"):
+            raise NotArmed(line)
+        raise PhotoFailed(nak_reason(line), line)
+    else:
+        raise PhotoFailed("NO_REPLY", "no START_OK")
+
+    # --- PHOTO_CHUNKs: up to 4096 bytes each, wait for OK <slot> <seq> ---
+    nchunks = (len(data) + CHUNK_MAX - 1) // CHUNK_MAX
+    for seq in range(nchunks):
+        payload = data[seq * CHUNK_MAX:(seq + 1) * CHUNK_MAX]
+        frame = build_frame(PHOTO_CHUNK, slot, seq, payload)
+        ok_line = f"OK {s} {seq}"
+        for _ in range(tries):
+            ser.write(frame)
+            line = wait_reply(ser, lambda l: l == ok_line
+                              or l.startswith((f"NAK {s} {seq} ", f"NAK {s} - ")), reply_timeout, log)
+            if line == ok_line:
+                break
+            if line is None or (line.startswith(f"NAK {s} {seq} ") and not line.endswith(" SEQ")):
+                continue      # lost, corrupted (CRC) or split (TIMEOUT) frame: resend this chunk
+            raise PhotoFailed(nak_reason(line), line)  # SEQ, or photo-level "NAK s - ...": give up
+        else:
+            ser.write(build_frame(CANCEL, slot))
+            raise PhotoFailed("NO_REPLY", f"chunk {seq} not acknowledged")
+        if on_chunk:
+            on_chunk(seq + 1, nchunks)
+
+    # --- PHOTO_END: payload = CRC-32 of the whole file (u32 LE) ---
+    end = build_frame(PHOTO_END, slot, 0, struct.pack("<I", zlib.crc32(data) & 0xFFFFFFFF))
+    for _ in range(tries):
+        ser.write(end)
+        line = wait_reply(ser, lambda l: l.startswith((f"ACK {s} ", f"NAK {s} ")), reply_timeout, log)
+        if line is None:
+            continue
+        if line.startswith("ACK"):
+            return line
+        raise PhotoFailed(nak_reason(line), line)
+    raise PhotoFailed("NO_REPLY", "no ACK after PHOTO_END")

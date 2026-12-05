@@ -26,8 +26,32 @@ uint32_t crc32_two(const uint8_t *a, uint32_t len_a, const uint8_t *b, uint32_t 
   return crc ^ 0xFFFFFFFFUL;
 }
 
+uint32_t crc32_continue(uint32_t crc, const uint8_t *buf, uint32_t len)
+{
+  if (len == 0U)
+  {
+    return crc;
+  }
+  /* The unit's internal register R and the zlib value Z are related by
+     Z = bitreverse(R) ^ 0xFFFFFFFF (output reversal + final XOR).
+     So to continue from Z, preload R = bitreverse(Z ^ 0xFFFFFFFF) through
+     the INIT register (HAL_CRC_Calculate copies INIT into the unit first),
+     then put the normal initial value back for everyone else. */
+  hcrc.Instance->INIT = __RBIT(crc ^ 0xFFFFFFFFUL);
+  uint32_t r = HAL_CRC_Calculate(&hcrc, (uint32_t *)(uintptr_t)buf, len);
+  hcrc.Instance->INIT = 0xFFFFFFFFUL;
+  return r ^ 0xFFFFFFFFUL;
+}
+
 uint32_t crc32_selftest(void)
 {
   static const uint8_t check[] = { '1','2','3','4','5','6','7','8','9' };
   return crc32_two(check, sizeof(check), NULL, 0);
+}
+
+uint32_t crc32_selftest_continue(void)
+{
+  static const uint8_t check[] = { '1','2','3','4','5','6','7','8','9' };
+  uint32_t crc = crc32_continue(0, check, 5);       /* "12345" */
+  return crc32_continue(crc, check + 5, 4);         /* + "6789" */
 }

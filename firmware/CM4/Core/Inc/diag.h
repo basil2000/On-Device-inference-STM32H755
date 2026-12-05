@@ -21,6 +21,13 @@ typedef struct {
   uint32_t evq_overflows;   /* events dropped because the queue was full      */
   uint32_t btn_presses;     /* debounced button presses                       */
   uint32_t tx_errors;       /* failed UART transmissions                      */
+  /* photo transfer (FSM-3) */
+  uint32_t crc_selftest_cont; /* "12345" continued with "6789"; 0xCBF43926    */
+  uint32_t chunks_ok;       /* chunks accepted in order                       */
+  uint32_t chunks_dup;      /* duplicate chunks (OK resent, not counted)      */
+  uint32_t chunks_nak;      /* chunks rejected with NAK SEQ                   */
+  uint32_t photos_ok;       /* photos whose whole-file CRC matched            */
+  uint32_t photos_failed;   /* photos ended with NAK FILECRC / TIMEOUT / ...  */
 } diag_t;
 
 extern volatile diag_t g_diag;

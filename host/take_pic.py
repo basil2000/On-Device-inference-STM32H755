@@ -21,6 +21,7 @@ Board link tests (no camera):
   .venv/bin/python host/take_pic.py --ping-bad-crc  # PING with a wrong CRC, expect NAK - CRC
   .venv/bin/python host/take_pic.py --listen 30     # print board lines for 30 s
                                                     # (press RESET -> READY, button -> ARMED)
+  .venv/bin/python host/take_pic.py --files a.jpg b.jpg   # send JPEGs as photos 0, 1, ...
 """
 import argparse
 import os
@@ -53,6 +54,88 @@ def link_ping(port, corrupt_crc=False, tries=3):
             # Other lines (READY after a reset, NAK ... TIMEOUT for a frame that
             # arrived split) are printed; keep waiting / retry.
     return 1
+
+
+def wait_armed(ser, timeout_s=120):
+    print("Press the BLUE button on the board to start a session...")
+    line = protocol.wait_reply(ser, lambda l: l == "ARMED", timeout_s)
+    if line is None:
+        sys.exit("No ARMED within 2 minutes, giving up.")
+    print("board: ARMED")
+
+
+def send_files(port, paths):
+    """Send existing JPEG files as photos 0, 1, 2, ... (DESIGN.md 7.8 --files fallback)."""
+    if len(paths) > 6:
+        sys.exit("At most 6 photos per session.")
+    ser = protocol.open_link(port)
+    print(f"{ser.port}: sending {len(paths)} file(s)")
+
+    # Start from a clean session (DESIGN.md 7.8: CONNECT -> WAIT_READY -> WAIT_ARMED):
+    # 1) is the board alive?  2) cancel any session left over from before
+    # (an early button press, or a previous run less than 60 s ago, whose
+    # already-stored slots would otherwise be "ACKed" without being resent),
+    # 3) wait for a fresh button press.
+    ser.write(protocol.build_frame(protocol.PING))
+    if protocol.wait_reply(ser, lambda l: l == "PONG", 1.0) is None:
+        sys.exit("Board does not answer PING. Is it plugged in and running?")
+    ser.write(protocol.build_frame(protocol.CANCEL))
+    if protocol.wait_reply(ser, lambda l: l == "CANCELLED", 0.3):
+        print("(cancelled a session that was still open on the board)")
+    wait_armed(ser)
+
+    # Whatever way this ends (done, a failed photo, Ctrl+C), close the session
+    # this script opened, so the board does not stay ARMED waiting for photos
+    # that will never come. (Once the M7 processing step exists, a full
+    # 6-photo run will wait for the RESULT line instead, and the board will
+    # leave ARMED by itself.)
+    try:
+        total_t0 = time.monotonic()
+        for slot, path in enumerate(paths):
+            send_one_file(ser, slot, path)
+        print(f"Done: {len(paths)} photo(s) in {time.monotonic() - total_t0:.1f} s")
+    finally:
+        ser.write(protocol.build_frame(protocol.CANCEL))
+        if protocol.wait_reply(ser, lambda l: l == "CANCELLED", 1.0):
+            print("Session closed on the board (back to IDLE).")
+    return 0
+
+
+def send_one_file(ser, slot, path):
+    """Send one JPEG as photo <slot>, with the whole-photo retry of DESIGN.md 6.3."""
+    with open(path, "rb") as f:
+        data = f.read()
+    name = os.path.basename(path)
+    photo_tries = 0
+    while True:
+        t0 = time.monotonic()
+        last_pct = [-1]
+
+        def progress(done, total):
+            pct = done * 100 // total
+            if pct // 10 != last_pct[0] // 10:     # print every 10 %
+                last_pct[0] = pct
+                print(f"  [{slot}] {name}: {done}/{total} chunks ({pct}%)", end="\r")
+
+        try:
+            ack = protocol.send_photo(ser, slot, data, on_chunk=progress)
+        except protocol.NotArmed:
+            # The board left ARMED between photos (button press or 60 s timeout).
+            sys.exit(f"\n  [{slot}] {name}: the session was ended on the board (NOT_ARMED).")
+        except protocol.PhotoFailed as e:
+            photo_tries += 1
+            print(f"\n  [{slot}] {name}: FAILED ({e.reason}: {e.line})")
+            if e.reason == "NOT_ARMED":
+                sys.exit("  The board ended the session: the blue button was pressed "
+                         "or the board was reset.")
+            if e.reason in ("FILECRC", "JPEG") and photo_tries <= 2:
+                print(f"  [{slot}] resending the whole photo (try {photo_tries + 1})")
+                continue
+            sys.exit(1)
+        dt = time.monotonic() - t0
+        print(f"  [{slot}] {name}: {len(data):,} bytes in {dt:.2f} s "
+              f"({len(data) / dt / 1024:.0f} KB/s)  ->  board: {ack}")
+        return
 
 
 def link_listen(port, seconds):
@@ -95,8 +178,12 @@ def main():
                     help="send PING with a wrong CRC and expect a NAK (tests the CRC check)")
     ap.add_argument("--listen", type=float, metavar="SECONDS",
                     help="print lines from the board for SECONDS")
+    ap.add_argument("--files", nargs="+", metavar="JPG",
+                    help="send existing JPEG files to the board as photos 0..5 (no camera)")
     args = ap.parse_args()
 
+    if args.files:
+        sys.exit(send_files(args.port, args.files))
     if args.ping or args.ping_bad_crc:
         sys.exit(link_ping(args.port, corrupt_crc=args.ping_bad_crc))
     if args.listen:

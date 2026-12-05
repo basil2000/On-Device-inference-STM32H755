@@ -100,7 +100,9 @@ static void dispatch(const event_t *ev)
     case EV_UART_ERR:  serial_restart();              break;
     case EV_BTN:
     case EV_FRAME:
-    case EV_FRAME_BAD: session_on_event(ev);          break;
+    case EV_FRAME_BAD:
+    case EV_PHOTO_OK:
+    case EV_PHOTO_FAIL: session_on_event(ev);         break;
     default:                                          break;
   }
 }
@@ -158,7 +160,8 @@ int main(void)
   __HAL_HSEM_CLEAR_FLAG(__HAL_HSEM_SEMID_TO_MASK(HSEM_RESULT));
   HAL_HSEM_ActivateNotification(__HAL_HSEM_SEMID_TO_MASK(HSEM_RESULT));
 
-  g_diag.crc_selftest = crc32_selftest();   /* expect 0xCBF43926 */
+  g_diag.crc_selftest      = crc32_selftest();            /* expect 0xCBF43926 */
+  g_diag.crc_selftest_cont = crc32_selftest_continue();   /* expect 0xCBF43926 */
 
   parser_init();
   button_init();
@@ -180,9 +183,11 @@ int main(void)
     /* 1) New bytes from the Mac -> frame parser (may emit frame events). */
     serial_poll(parser_feed);
 
-    /* 2) Time-based checks: frame gap timeout, button debounce. */
+    /* 2) Time-based checks: frame gap timeout, button debounce,
+          photo gap (10 s) and session inactivity (60 s) timeouts. */
     parser_tick(now);
     button_tick(now);
+    session_tick(now);
 
     /* 3) Handle every queued event, one at a time (run-to-completion). */
     event_t ev;

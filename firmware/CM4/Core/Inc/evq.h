@@ -22,6 +22,8 @@ typedef enum {
   EV_UART_ERR,      /* USART3 error stopped the DMA reception      - from ISR  */
   EV_FRAME,         /* valid frame received (CRC OK)               - FSM-2     */
   EV_FRAME_BAD,     /* frame rejected                              - FSM-2     */
+  EV_PHOTO_OK,      /* photo in .slot fully received, file CRC OK  - FSM-3     */
+  EV_PHOTO_FAIL,    /* photo in .slot failed (NAK already sent)    - FSM-3     */
 } ev_type_t;
 
 /* Reasons carried by EV_FRAME_BAD (become the <reason> of a NAK line). */

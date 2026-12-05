@@ -51,18 +51,28 @@ def open_link(port=None):
     port = port or find_port()
     ser = serial.Serial(port, BAUD, timeout=0.05)
     ser.reset_input_buffer()
+    _partial.pop(id(ser), None)   # a new port starts with no half-read line
     return ser
+
+
+# Bytes of a line that has started but not finished yet, per open port.
+# Kept between read_line() calls: if a call times out in the middle of a line,
+# the bytes already read must not be thrown away (that lost first letters,
+# e.g. "ANCELLED" instead of "CANCELLED").
+_partial = {}
 
 
 def read_line(ser, timeout_s):
     """Return one line from the board (without '\\n'), or None on timeout."""
     deadline = time.monotonic() + timeout_s
-    buf = bytearray()
+    buf = _partial.setdefault(id(ser), bytearray())
     while time.monotonic() < deadline:
         b = ser.read(1)
         if not b:
             continue
         if b == b"\n":
-            return buf.decode("ascii", errors="replace").rstrip("\r")
+            line = buf.decode("ascii", errors="replace").rstrip("\r")
+            buf.clear()
+            return line
         buf += b
-    return None
+    return None   # partial line (if any) stays in _partial for the next call

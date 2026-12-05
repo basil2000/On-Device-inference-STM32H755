@@ -10,9 +10,9 @@
 ## 1. Overview
 
 The user presses the blue button on the board to **arm** it. The user then takes **6 photos**
-with our Python script on the Mac (`host/take_pic.py`): it shows a live webcam preview, and
-each press of **SPACE** saves the camera frame as a JPEG and sends that **JPEG file unchanged**
-over the USB cable to the board. Saving the frame as a JPEG (what any camera app does) is the
+with our Python script on the Mac (`host/take_pic.py`): once the board is armed it opens the
+webcam and takes the 6 photos in a quick burst, saves each camera frame as a JPEG and sends that
+**JPEG file unchanged** over the USB cable to the board. Saving the frame as a JPEG (what any camera app does) is the
 only thing the Mac does. It does **no image processing**: no grayscale, no resizing, no face finding.
 
 On the board, all image work happens on-chip:
@@ -54,7 +54,7 @@ it stays after power-off.
 **B. Running (every time a photo is taken).**
 
 ```
-① take_pic.py (ours)     user presses SPACE: webcam frame saved as photo.jpg (1920×1080)
+① take_pic.py (ours)     after ARMED, a burst of 6 webcam frames saved as photo0..5.jpg (1920×1080)
 ② take_pic.py (ours)     reads the file's bytes, sends them out the USB port
 ③ USB cable → ST-LINK    turns USB data into plain serial signals (TX/RX wires)
 ④ USART3 (STM32 serial)  receives the bytes
@@ -146,7 +146,7 @@ cannot change a 4-of-6 vote.
 | ID | Requirement |
 |----|-------------|
 | FR-1 | Pressing the user button (B1) while IDLE arms the board and clears all 6 slots. |
-| FR-2 | The Mac script (`take_pic.py`) captures a webcam photo on each SPACE press, saves it as a baseline JPEG, and sends the file **unmodified** to the next slot (0–5). |
+| FR-2 | After ARMED, the Mac script (`take_pic.py`) captures 6 webcam photos in a burst, saves each as a baseline JPEG, and sends each file **unmodified** to the next slot (0–5). |
 | FR-3 | Photos are sent in ≤ 4 KB chunks. Each chunk has a CRC-32 and is acknowledged. The whole file is also CRC-checked. |
 | FR-4 | The M4 decodes each JPEG with the **hardware JPEG codec**, uses only the Y (brightness) channel, and shrinks it to 160×120 by area averaging. |
 | FR-5 | Photos of any size from 160×120 to 2400×1800 (after 4:3 centre crop) are accepted. Progressive JPEGs are rejected with a clear error. |
@@ -206,7 +206,7 @@ cannot change a 4-of-6 vote.
 | Item | Where | Size |
 |------|-------|------|
 | 6 slots × 160×120 | SRAM1 | 115.2 KB |
-| UART DMA ring buffer | SRAM2 | 2 KB |
+| UART DMA ring buffer (holds ~3 whole frames, see below) | SRAM2 | 16 KB |
 | Chunk buffers (2 × 4 KB) | SRAM2 | 8 KB |
 | Shrink accumulators: sum u16 + count u8 per output pixel | SRAM2 | 57.6 KB |
 | Crop/scale lookup tables (`xmap`, `ymap`) | SRAM2 | ~4.2 KB |
@@ -218,6 +218,11 @@ cannot change a 4-of-6 vote.
 
 The accumulator limit is 15 × 15 source pixels per output pixel, so 225 × 255 = 57 375
 fits in u16. That covers photos up to 2400×1800 after the 4:3 crop.
+
+The UART ring is sized by the protocol, not by CPU speed: with stop-and-wait at most one
+frame (≤ 4108 B) is in flight, plus one resend after a timeout. A 2 KB ring covers only
+22 ms of data at 921 600 baud and overflowed while the JPEG codec interrupt (interrupt
+mode moves one 32-bit word per FIFO event) held the main loop up; 16 KB can never overflow.
 
 ### 5.3 Cache coherency
 
@@ -310,13 +315,16 @@ Every frame has the same layout:
 | `START_OK <slot>` | Decoder started, send chunks |
 | `OK <slot> <seq>` | Chunk received and accepted. Send the next one. |
 | `ACK <slot> <W>x<H>` | Photo fully decoded, shrunk and stored (reports original size) |
-| `NAK <slot> <seq\|-> <reason>` | Rejected. Reasons: `CRC`, `SEQ`, `HDR`, `TIMEOUT`, `NOT_ARMED`, `BUSY`, `FORMAT` (e.g. progressive), `TOO_LARGE`, `JPEG` (decode error), `FILECRC` |
+| `NAK <slot> <seq\|-> <reason>` | Rejected. Reasons: `CRC`, `SEQ`, `HDR`, `TIMEOUT`, `NOT_ARMED`, `BUSY`, `FORMAT` (e.g. progressive), `TOO_LARGE`, `JPEG` (decode error), `FILECRC`, `EMPTY` (DUMP of a slot with no photo) |
 | `DUMP <slot> 19200` + raw bytes | Debug image readback |
 | `FACE <slot> <x> <y> <w> <h> <score>` / `FACE <slot> NONE` | Detection result per photo |
 | `RESULT <MATCH\|NO_MATCH> <yes>/6` | Final decision |
 | `CANCELLED` / `ERR <reason>` | Session ended early |
 
 ### 6.3 Rules
+- **Chunk sizes:** every chunk except the last of a photo is a multiple of 4 bytes (the Mac
+  always sends 4096). The JPEG HAL feeds the codec in 32-bit words and trims odd-sized
+  input buffers; the board feeds a photo's last 1–3 bytes to the codec separately.
 - **Stop-and-wait:** the Mac sends one chunk, then waits for `OK` (1 s timeout, 3 tries).
   The board only sends `OK` when it has a free chunk buffer, which gives automatic flow control.
 - **Duplicates:** if `OK` is lost and the Mac resends the same chunk (same SEQ), the board
@@ -637,16 +645,16 @@ stateDiagram-v2
     [*] --> CONNECT
     CONNECT --> WAIT_READY : open serial port 921600, open webcam
     WAIT_READY --> WAIT_ARMED : READY or PONG / prompt press blue button
-    WAIT_ARMED --> CAPTURE : ARMED / k=0
-    CAPTURE --> CAPTURE : no key / show live preview
-    CAPTURE --> SEND_START : SPACE / save k.jpg (baseline), read bytes unchanged
+    WAIT_ARMED --> CAPTURE : ARMED / open camera
+    CAPTURE --> CAPTURE : ~1 s settle, then burst / save 0..5.jpg (baseline)
+    CAPTURE --> SEND_START : 6 photos taken / close camera, k=0
     SEND_START --> SEND_CHUNK : START_OK k / i=0
     SEND_START --> WAIT_ARMED : NAK NOT_ARMED
     SEND_CHUNK --> SEND_CHUNK : OK k i [more chunks] / i++
     SEND_CHUNK --> SEND_CHUNK : NAK or 1 s timeout [tries<3] / resend chunk i
     SEND_CHUNK --> SEND_END : OK for last chunk
     SEND_CHUNK --> ABORT : tries exhausted / send CANCEL
-    SEND_END --> CAPTURE : ACK k [k<5] / k++
+    SEND_END --> SEND_START : ACK k [k<5] / k++
     SEND_END --> WAIT_RESULT : ACK 5
     SEND_END --> SEND_START : NAK JPEG or FILECRC [photo tries<2] / resend whole photo
     WAIT_RESULT --> WAIT_RESULT : FACE line / store box and score
@@ -660,9 +668,18 @@ stateDiagram-v2
   progressive turned off, so the file always suits the hardware decoder.
 - **Preview:** mirrored on screen (like a selfie camera) with a 4:3 guide box and a face
   oval. The **saved photo is not mirrored**.
-- **Storage:** every photo is kept in `host/captures/<timestamp>.jpg`. The file can be
-  resent if a transfer fails, and reused later as training data.
-- SPACE is ignored while a photo is being sent (~3 s each), so photos never queue up.
+- **Storage:** a session's photos are saved in `host/captures/session_<timestamp>/` (so a
+  failed transfer can resend the file) and **deleted when the session ends**, also after an
+  error or Ctrl+C. `--keep` keeps them; `--save-only` just takes photos without the board
+  (e.g. to collect training data).
+- **Capture:** no keys. After ARMED the Mac's built-in camera opens. It is found by name
+  (OpenCV numbers cameras by sorting their uniqueIDs, which `system_profiler` also lists,
+  so an iPhone Continuity Camera can take number 0). The script shows "Look at the camera" for
+  ~1 s while exposure settles, then takes the 6 photos in a burst (~1 s). Black frames are
+  never sent. The photos are then sent one after another in a background thread while
+  the window shows them with the progress.
+- Before arming, the script sends PING and a CANCEL, so every run starts at photo 0 even if
+  a session was left open on the board. It closes its session when it ends.
 - macOS asks once for **camera permission** for Terminal or VS Code
   (*System Settings → Privacy & Security → Camera*).
 - Face boxes come back in 160×120 coordinates. The Mac maps them back (× scale + crop
@@ -686,9 +703,8 @@ sequenceDiagram
     M4->>Mac: READY
     U->>M4: press B1
     M4->>Mac: ARMED
+    Mac->>Mac: open webcam, burst of 6 frames saved as 0..5.jpg
     loop 6 photos (k = 0..5)
-        U->>Mac: press SPACE
-        Mac->>Mac: save webcam frame as k.jpg
         Mac->>M4: PHOTO_START slot k, size
         M4->>J: start decode
         M4->>Mac: START_OK k
@@ -804,7 +820,7 @@ course proj/
 | M3 | Serial PING | `take_pic.py --ping` gets `PONG`. Button sends `ARMED`. |
 | M4 | Chunked transfer | A `take_pic.py` JPEG is sent in chunks. The board's whole-file CRC matches the Mac's. (No decoding yet.) |
 | M5 | JPEG decode + shrink | Board decodes and shrinks one photo. `dump_slot.py` shows it, and it matches `shrink.py` (mean abs. difference ≤ 2 grey levels). |
-| M6 | Full 6-photo session | 6 SPACE presses in `take_pic.py` → 6 slots filled → M7 prints a checksum of each slot |
+| M6 | Full 6-photo session | `take_pic.py` burst of 6 → 6 slots filled → M7 prints a checksum of each slot |
 | M7 | Vision lib on Mac | `vision_cli` boxes match OpenCV `detectMultiScale` (IoU ≥ 0.7) on 50 images |
 | M8 | Detector on M7 | Board boxes = Mac boxes (±1 px). DETECT time measured. |
 | M9 | Classifier trained | ≥ 95 % validation accuracy, confusion matrix recorded |

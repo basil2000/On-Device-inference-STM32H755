@@ -24,6 +24,13 @@ typedef enum {
   EV_FRAME_BAD,     /* frame rejected                              - FSM-2     */
   EV_PHOTO_OK,      /* photo in .slot fully received, file CRC OK  - FSM-3     */
   EV_PHOTO_FAIL,    /* photo in .slot failed (NAK already sent)    - FSM-3     */
+  /* JPEG codec callbacks (ISR). .seq = decode generation, so events from an
+     aborted decode are ignored. */
+  EV_JPEG_NEED_DATA,/* a chunk buffer became free                  - from ISR  */
+  EV_JPEG_INFO,     /* header read: size, colour format            - from ISR  */
+  EV_JPEG_DATA,     /* output buffer .slot full, .len bytes        - from ISR  */
+  EV_JPEG_DONE,     /* whole image decoded                         - from ISR  */
+  EV_JPEG_ERR,      /* decode error                                - from ISR  */
 } ev_type_t;
 
 /* Reasons carried by EV_FRAME_BAD (become the <reason> of a NAK line). */

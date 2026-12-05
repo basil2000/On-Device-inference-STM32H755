@@ -38,10 +38,13 @@ typedef enum { DEC_NONE = 0, DEC_MATCH, DEC_NO_MATCH } decision_t;
 
 typedef struct { uint8_t found, x, y, w, h; } face_box_t;   /* 160x120 coords */
 
-/* SRAM1 0x3000_0000. NOTE: not placed yet - the Cortex-M4 linker script
- * currently uses all of SRAM1-3 for its own RAM, so this region must be
- * reserved in the linker scripts before the image slots are used. */
+/* SRAM1 0x3000_0000: the 6 image slots (160x120 grayscale each).
+ * Written by the M4 after shrinking, read by the M7. The M4 linker script
+ * leaves SRAM1 out of its RAM, so nothing else is placed here.
+ * slot_valid_mask (below) says which slots hold a finished photo. */
+#define FRAME_STORE_ADDR   0x30000000UL
 typedef struct { uint8_t px[NUM_SLOTS][FRAME_BYTES]; } frame_store_t;
+#define FRAME_STORE   ((frame_store_t *) FRAME_STORE_ADDR)
 
 /* Shared control block (mailbox) in SRAM4 at 0x3800_0000.
  * Neither core's linker script places anything there, so we use it through

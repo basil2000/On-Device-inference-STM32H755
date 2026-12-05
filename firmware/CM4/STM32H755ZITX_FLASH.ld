@@ -38,13 +38,20 @@ ENTRY(Reset_Handler)
 _estack = ORIGIN(RAM) + LENGTH(RAM); /* end of RAM */
 /* Generate a link error if heap and stack don't fit into RAM */
 _Min_Heap_Size = 0x200;      /* required amount of heap  */
-_Min_Stack_Size = 0x400; /* required amount of stack */
+_Min_Stack_Size = 0x2000; /* required amount of stack (8 KB; DESIGN.md 5.2 budgets ~16 KB for stack + data) */
 
 /* Specify the memory areas */
+/* D2 SRAM as the M4 sees it at 0x1000_0000 (same memory as 0x3000_0000):
+     SRAM1 0x1000_0000 128K : the 6 image slots, shared with the M7 (DESIGN.md 5.1).
+                              Deliberately NOT given to the linker; used through
+                              FRAME_STORE (0x3000_0000) in Common/Inc/shared.h.
+     SRAM2 0x1002_0000 128K : M4 private: variables, buffers and the stack.
+     SRAM3 0x1004_0000  32K : JPEG decoder output buffers (section .sram3). */
 MEMORY
 {
 FLASH (rx)     : ORIGIN = 0x08100000, LENGTH = 1024K
-RAM (xrw)      : ORIGIN = 0x10000000, LENGTH = 288K
+RAM (xrw)      : ORIGIN = 0x10020000, LENGTH = 128K
+SRAM3 (xrw)    : ORIGIN = 0x10040000, LENGTH = 32K
 }
 
 /* Define output sections */
@@ -162,6 +169,16 @@ SECTIONS
   } >RAM
 
 
+
+  /* JPEG decoder output buffers in SRAM3. NOLOAD: not cleared or copied at
+     startup, the decoder fills them before they are read. */
+  .sram3 (NOLOAD) :
+  {
+    . = ALIGN(32);
+    *(.sram3)
+    *(.sram3*)
+    . = ALIGN(4);
+  } >SRAM3
 
   /* Remove information from the standard libraries */
   /DISCARD/ :

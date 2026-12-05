@@ -28,6 +28,12 @@ typedef struct {
   uint32_t chunks_nak;      /* chunks rejected with NAK SEQ                   */
   uint32_t photos_ok;       /* photos whose whole-file CRC matched            */
   uint32_t photos_failed;   /* photos ended with NAK FILECRC / TIMEOUT / ...  */
+  /* JPEG decode + shrink */
+  uint32_t jpeg_errors;     /* decoder error callbacks                        */
+  uint32_t ok_deferred;     /* OKs held back until a chunk buffer was free    */
+  uint32_t out_pauses;      /* decoder output paused (both buffers full)      */
+  uint32_t last_photo_ms;   /* PHOTO_START -> ACK of the last photo           */
+  uint32_t last_tail_ms;    /* END received -> ACK (decode + shrink finish)   */
 } diag_t;
 
 extern volatile diag_t g_diag;

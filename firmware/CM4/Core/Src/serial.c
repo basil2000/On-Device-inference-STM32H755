@@ -77,6 +77,16 @@ void serial_send_line(const char *text)
   }
 }
 
+void serial_send_bytes(const uint8_t *data, uint16_t len)
+{
+  /* ~11 us per byte at 921600 baud: allow twice the time it should take. */
+  uint32_t timeout_ms = 20U + ((uint32_t)len * 22U) / 1000U;
+  if (HAL_UART_Transmit(&huart3, data, len, timeout_ms) != HAL_OK)
+  {
+    g_diag.tx_errors++;
+  }
+}
+
 /* HAL callback: runs in interrupt context after the HAL has stopped the DMA. */
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {

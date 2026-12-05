@@ -20,6 +20,7 @@
 #include "main.h"
 #include "crc.h"
 #include "dma.h"
+#include "jpeg.h"
 #include "usart.h"
 #include "gpio.h"
 
@@ -33,6 +34,7 @@
 #include "parser_fsm.h"
 #include "button_fsm.h"
 #include "session_fsm.h"
+#include "photo_rx_fsm.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -103,6 +105,11 @@ static void dispatch(const event_t *ev)
     case EV_FRAME_BAD:
     case EV_PHOTO_OK:
     case EV_PHOTO_FAIL: session_on_event(ev);         break;
+    case EV_JPEG_NEED_DATA:
+    case EV_JPEG_INFO:
+    case EV_JPEG_DATA:
+    case EV_JPEG_DONE:
+    case EV_JPEG_ERR:  photo_rx_on_codec_event(ev);   break;
     default:                                          break;
   }
 }
@@ -154,6 +161,7 @@ int main(void)
   MX_DMA_Init();
   MX_USART3_UART_Init();
   MX_CRC_Init();
+  MX_JPEG_Init();
   /* USER CODE BEGIN 2 */
   /* Ask the HSEM block to interrupt the M4 whenever the M7 releases
      HSEM_RESULT (the "ping"). */

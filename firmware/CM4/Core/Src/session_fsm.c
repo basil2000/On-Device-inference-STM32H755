@@ -15,6 +15,7 @@
   *        (DESIGN.md goes through ERROR for 3 s; added with the result display)
   *    any state PING   -> send PONG
   *    bad frame        -> send "NAK <slot|-> <seq|-> <HDR|CRC|TIMEOUT>"
+ *    any state DUMP   -> "DUMP <slot> 19200" + pixels, or "NAK <slot> - EMPTY"
   *  After the 6th photo (n == 6) the session stays ARMED for now; handing the
   *  job to the M7 (#9, PROC_WAIT) comes with the M7 job controller.
   ******************************************************************************
@@ -111,8 +112,25 @@ static void on_frame(const event_t *ev)
       last_activity_ms = HAL_GetTick();
       photo_rx_on_frame(ev, n);
     }
+    return;
   }
-  /* DUMP: added in the decode step. */
+
+  if (ev->frame_type == FT_DUMP)
+  {
+    /* Debug read-back of a stored 160x120 slot (DESIGN.md 6.2):
+       "DUMP <slot> 19200" then the 19200 raw pixel bytes, row by row. */
+    if (SHARED_CTRL->slot_valid_mask & (1U << ev->slot))
+    {
+      snprintf(line, sizeof(line), "DUMP %u %u", (unsigned)ev->slot, (unsigned)FRAME_BYTES);
+      serial_send_line(line);
+      serial_send_bytes(FRAME_STORE->px[ev->slot], FRAME_BYTES);
+    }
+    else
+    {
+      snprintf(line, sizeof(line), "NAK %u - EMPTY", (unsigned)ev->slot);
+      serial_send_line(line);
+    }
+  }
 }
 
 static void on_bad_frame(const event_t *ev)

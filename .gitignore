@@ -33,3 +33,9 @@ slides/*.fdb_latexmk
 
 # STM32CubeIDE macOS marker file
 firmware/.osx.project
+
+# Reference environment (OpenCV 4.x: Viola-Jones detector + face model), tools only
+.venv-cv4/
+
+# Mac build of the vision code
+tools/vision_cli/vision_cli

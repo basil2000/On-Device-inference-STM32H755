@@ -17,14 +17,15 @@ project-specific settings you need to know before changing the CubeMX project.
 
 | Step (DESIGN.md §10) | State |
 |---|---|
-| M1 Dual-core bring-up | ✅ both cores boot and run |
-| M2 Inter-core signalling (HSEM) | ✅ M7 ↔ M4 ping-pong, counters in shared SRAM4 |
-| M3 Serial PING / button | ✅ PING → PONG, button → ARMED / CANCELLED |
-| M4 Chunked photo transfer | ✅ stop-and-wait 4 KB chunks, CRC-32, retries |
-| M5 JPEG decode + shrink | ✅ board result = `tools/shrink.py` (mean diff ≈ 0.06 grey levels) |
-| Clocks 400 / 200 MHz | ✅ 242 KB photo in 3.0 s |
-| M6 Full 6-photo session → M7 job | ✅ M7 checksums each slot; matches the Mac's CRC of a DUMP |
-| M7–M12 | detector, CNN, integration, evaluation |
+| M1 Dual-core bring-up | done: both cores boot and run |
+| M2 Inter-core signalling (HSEM) | done: M7 and M4 signal each other (HSEM) |
+| M3 Serial PING / button | done: PING -> PONG, button -> ARMED / CANCELLED |
+| M4 Chunked photo transfer | done: stop-and-wait 4 KB chunks, CRC-32, retries |
+| M5 JPEG decode + shrink | done: board result = `tools/shrink.py` (mean diff 0.06 grey levels) |
+| Clocks 400 / 200 MHz | done: 242 KB photo in 3.0 s |
+| M6 Full 6-photo session to the M7 | done: M7 checksums each slot; matches the Mac's CRC of a DUMP |
+| M7 Face detector on the Mac | done: our C detector = OpenCV on 64/64 photos (mean IoU 0.989) |
+| M8-M12 | detector on the M7, CNN, integration, evaluation |
 
 ## Quick start
 
@@ -54,6 +55,15 @@ photos in ~1 s, sends them, then closes the session and deletes the photos unles
 .venv/bin/python host/take_pic.py --files a.jpg b.jpg ...   # send existing JPEGs (no camera)
 .venv/bin/python host/dump_slot.py --slot 0 --compare photo.jpg --show   # board slot vs Mac
 .venv/bin/python tools/shrink.py photo.jpg                  # the board's shrink, in Python
+```
+
+**Face detector test (M7):** OpenCV 5 no longer ships the Viola-Jones detector, so the
+reference runs in a separate OpenCV 4 environment:
+```bash
+python3 -m venv .venv-cv4 && .venv-cv4/bin/pip install -r tools/requirements-ref.txt
+.venv-cv4/bin/python tools/cascade_to_c.py          # regenerate the C tables (only if needed)
+make -C tools/vision_cli                            # build the detector for the Mac
+.venv-cv4/bin/python tools/test_detector.py host/captures [--show]
 ```
 Photos (`host/captures/`) are personal data and are **git-ignored**.
 
@@ -103,8 +113,11 @@ holds the decoder buffers, and SRAM1 stays free for the image slots.
 DESIGN.md                 specification (kept in sync with the code)
 firmware/                 STM32CubeIDE dual-core project (firmware.ioc = CubeMX settings)
   Common/Inc/shared.h     shared memory map, HSEM IDs, shared structs (both cores)
+  Common/vision/          face detector in portable C (builds on the Mac and the M7)
   CM4/Core/Src/           M4: event loop, serial, parser, session, photo receive, shrink, button
   CM7/Core/Src/           M7: boot, MPU + caches, job controller (detector + CNN to come)
 host/                     Mac side: take_pic.py, protocol.py, dump_slot.py
 tools/shrink.py           Python copy of the board's shrink (reference + training data)
+tools/cascade_to_c.py     OpenCV face model -> C tables for the detector
+tools/vision_cli/         Mac build of the board's detector; test_detector.py compares it with OpenCV
 ```

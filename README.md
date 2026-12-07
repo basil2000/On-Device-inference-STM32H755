@@ -2,7 +2,7 @@
 
 ENPM615 course project. The Mac takes 6 webcam photos and sends them over USB to a
 **NUCLEO-H755ZI-Q** board. The board decodes and shrinks each photo, finds the face and
-decides with a small CNN whether it is the enrolled user: **green LED = match, red = no match**.
+decides with a small CNN whether it is the enrolled user: **green LED blinks = match, red blinks = no match**.
 All image processing happens on the microcontroller; the Mac only takes the photos.
 
 - **Cortex-M4 (200 MHz):** serial link, protocol, hardware JPEG decoder, shrinking to 160×120, button, LEDs
@@ -29,7 +29,8 @@ project-specific settings you need to know before changing the CubeMX project.
 | M8 Face detector on the M7 | done: board boxes = Mac boxes on the same pixels; ~99 ms per photo |
 | M9 CNN trained (first model) | done for now: 15.7 KB int8 model; preliminary, only 64 photos of you (DESIGN.md §8.4) |
 | M10 CNN on the M7 | done: X-CUBE-AI, scores = TFLite exactly, 3 ms per photo; RESULT MATCH / NO_MATCH. Second model (280 photos of you): live test MATCH 6/6 |
-| M11-M12 | LEDs (green / red), evaluation |
+| M11 LEDs | done: green / red blinking for the result, red steady on error; stays until the next button press |
+| M12 | evaluation |
 
 ## Quick start
 
@@ -54,6 +55,12 @@ photos in ~1 s, sends them, then closes the session and deletes the photos unles
 The board answers with the face box, the CNN's P(me) and the M7 times for each photo,
 then `RESULT MATCH` or `NO_MATCH` (at least 4 of 6 photos must say "me"). The script prints
 them and draws the boxes on the thumbnails: green = "me", red = "not me".
+
+**The board's LEDs** (DESIGN.md §7.5): green steady = ready (after reset); yellow steady = armed,
+receiving photos; yellow blinking = processing; then **green blinking = it's you**, **red
+blinking = not you**, **red steady = error** (e.g. armed for 60 s without photos). The outcome
+stays until the next blue press. Run the script first, then press blue (the script cancels a
+session that was already armed).
 
 **Other tools:**
 ```bash

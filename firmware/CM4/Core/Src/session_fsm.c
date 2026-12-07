@@ -29,7 +29,11 @@
   *    #15 PROC_WAIT   EV_BTN                   -> ignored
   *    #16 SHOW_RESULT 5 s                      -> IDLE
   *    #17 SHOW_RESULT EV_BTN                   -> same as #4
-  *    #18 ERROR       3 s or EV_BTN            -> IDLE
+  *    #18 ERROR       3 s                      -> IDLE
+  *    #18b ERROR      EV_BTN                   -> same as #4 (one press starts again)
+  *  LEDs (FSM-5): READY green, ARMED yellow, PROC_WAIT yellow blinking; the
+  *  outcome (MATCH green blinking, NO_MATCH red blinking, ERROR red) stays
+  *  until the next ARMED, also while the session is back in IDLE.
   *    any state: PING -> PONG; DUMP -> slot pixels or NAK EMPTY;
   *               bad frame -> NAK <slot|-> <seq|-> <HDR|CRC|TIMEOUT>
   ******************************************************************************
@@ -38,6 +42,7 @@
 #include "serial.h"
 #include "parser_fsm.h"
 #include "photo_rx_fsm.h"
+#include "led_fsm.h"
 #include "main.h"           /* HAL_GetTick, HSEM */
 #include "../../../Common/Inc/shared.h"
 #include <stdio.h>
@@ -54,11 +59,30 @@ static sstate_t state;
 static uint8_t  n;               /* photos stored in this session (0..6) */
 static uint32_t t_state;         /* when the current state was entered */
 static uint32_t last_activity_ms;
+static led_pattern_t outcome = PAT_READY;   /* last result shown, until the next arm */
+
+/* FSM-5 pattern for each session state (DESIGN.md 7.5). */
+static void show(sstate_t s)
+{
+  switch (s)
+  {
+    case S_WAIT_CM7:    led_set(PAT_BOOT);  break;
+    case S_IDLE:        led_set(outcome);   break;   /* READY, or the last result */
+    case S_ARMED:       outcome = PAT_READY; led_set(PAT_ARMED); break;
+    case S_PROC_WAIT:   led_set(PAT_BUSY);  break;
+    case S_SHOW_RESULT:
+      outcome = (SHARED_CTRL->decision == DEC_MATCH) ? PAT_MATCH : PAT_NOMATCH;
+      led_set(outcome);
+      break;
+    case S_ERROR:       outcome = PAT_ERROR; led_set(PAT_ERROR); break;
+  }
+}
 
 static void enter(sstate_t s)
 {
   state = s;
   t_state = HAL_GetTick();
+  show(s);
 }
 
 static int32_t in_state_ms(uint32_t now) { return (int32_t)(now - t_state); }
@@ -118,7 +142,7 @@ static void on_button(void)
     case S_IDLE:        arm();                 break;   /* row 4  */
     case S_SHOW_RESULT: arm();                 break;   /* row 17 */
     case S_ARMED:       to_idle("CANCELLED");  break;   /* row 10 */
-    case S_ERROR:       to_idle(NULL);         break;   /* row 18 */
+    case S_ERROR:       arm();                 break;   /* row 18b */
     default:                                   break;   /* WAIT_CM7, PROC_WAIT (row 15): ignored */
   }
 }
@@ -144,6 +168,7 @@ static void on_frame(const event_t *ev)
     if (state == S_ARMED)                                        /* row 6 */
     {
       last_activity_ms = HAL_GetTick();
+      led_activity();
       photo_rx_on_frame(ev, n);
     }
     else if (state == S_PROC_WAIT)                               /* row 14 */

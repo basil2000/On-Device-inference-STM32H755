@@ -25,7 +25,7 @@ On the board, all image work happens on-chip:
 | 4. Find face | **Cortex-M7** | Viola-Jones face detection (classical computer vision) |
 | 5. Recognise | **Cortex-M7** | Crops the face to 64×64 and a small int8 CNN answers "is this me?" |
 | 6. Decide | **Cortex-M7** | Majority vote over the 6 photos (≥ 4 yes → MATCH) |
-| 7. Show | **Cortex-M4** | **Green LED blinks** = match, **red LED blinks** = no match, result also sent to the Mac |
+| 7. Show | **Cortex-M4** | **Green LED blinks** = match, **red LED blinks** = no match, until the next button press; result also sent to the Mac |
 
 ### 1.1 Who does what
 
@@ -154,7 +154,7 @@ cannot change a 4-of-6 vote.
 | FR-7 | The M7 detects the face in each 160×120 image (Haar cascade), crops it, and resizes it to 64×64. |
 | FR-8 | The M7 classifies each crop with the CNN. A photo with no detected face counts as a **NO** vote. |
 | FR-9 | MATCH if ≥ 4 of 6 votes are yes. |
-| FR-10 | MATCH → green LED (LD1) blinks. NO-MATCH → red LED (LD3) blinks. The decision and face boxes are sent to the Mac. |
+| FR-10 | MATCH → green LED (LD1) blinks. NO-MATCH → red LED (LD3) blinks. Error → red LED steady. The outcome stays until the next button press. The decision and face boxes are sent to the Mac. |
 | FR-11 | Pressing the button while receiving cancels the session. 60 s with no data causes a timeout. |
 
 ### 3.2 Non-functional
@@ -431,7 +431,8 @@ stateDiagram-v2
 
     SHOW_RESULT --> IDLE : 5 s elapsed
     SHOW_RESULT --> ARMED : EV_BTN / new session
-    ERROR --> IDLE : 3 s elapsed or EV_BTN
+    ERROR --> IDLE : 3 s elapsed
+    ERROR --> ARMED : EV_BTN / new session
 ```
 
 | # | Current | Event | Guard | Action | Next |
@@ -453,7 +454,8 @@ stateDiagram-v2
 | 15 | PROC_WAIT | EV_BTN | — | ignored: the M7 job always runs to completion (≤ 6 × 150 ms, NFR-3) | PROC_WAIT |
 | 16 | SHOW_RESULT | EV_TICK | t > 5 s | — | IDLE |
 | 17 | SHOW_RESULT | EV_BTN | — | same as #4 | ARMED |
-| 18 | ERROR | EV_TICK / EV_BTN | t > 3 s or button | — | IDLE |
+| 18 | ERROR | EV_TICK | t > 3 s | — (red LED stays on) | IDLE |
+| 18b | ERROR | EV_BTN | — | same as #4 (one press starts again) | ARMED |
 
 ---
 
@@ -579,23 +581,32 @@ stateDiagram-v2
 
 ### 7.5 FSM-5 — M4 LED Indicator
 
+The session controller picks a pattern when it enters a state (`session_fsm.c`, `show()`);
+`led_fsm.c` runs it without blocking. The **outcome stays until the next blue-button press**,
+also after the session has gone back to IDLE, so the board always shows the last answer.
+
 | Pattern | Set by session state | Green LD1 | Yellow LD2 | Red LD3 |
 |---------|---------------------|-----------|------------|---------|
-| `PAT_BOOT` | BOOT / WAIT_CM7 | off | on solid | off |
-| `PAT_IDLE` | IDLE | off | 1 Hz heartbeat | off |
-| `PAT_ARMED` | ARMED | off | on. Flickers while chunks arrive. | off |
-| `PAT_BUSY` | PROC_WAIT | off | 10 Hz fast blink | off |
-| `PAT_MATCH` | SHOW_RESULT (MATCH) | **2 Hz blink, 5 s** | off | off |
-| `PAT_NOMATCH` | SHOW_RESULT (NO_MATCH) | off | off | **2 Hz blink, 5 s** |
-| `PAT_ERROR` | ERROR | off | on | on solid, 3 s |
+| `PAT_BOOT` | WAIT_CM7 (a fraction of a second) | off | off | off |
+| `PAT_READY` | IDLE after power-up / reset, or after a cancelled session | **on** | off | off |
+| `PAT_ARMED` | ARMED | off | **on**, off for 40 ms when a chunk arrives | off |
+| `PAT_BUSY` | PROC_WAIT (~0.7 s) | off | **4 Hz blink** | off |
+| `PAT_MATCH` | SHOW_RESULT (MATCH), then IDLE | **2 Hz blink** | off | off |
+| `PAT_NOMATCH` | SHOW_RESULT (NO_MATCH), then IDLE | off | off | **2 Hz blink** |
+| `PAT_ERROR` | ERROR, then IDLE | off | off | **on** |
+
+Steady and blinking are kept apart on purpose: green steady = ready, green blinking = you;
+red blinking = someone else, red steady = something went wrong. Normal use after the first
+session: last outcome → blue → yellow → yellow blinking → new outcome. Green steady comes back
+only after a reset or a cancelled session (blue pressed while armed).
 
 ```mermaid
 stateDiagram-v2
-    [*] --> LED_OFF_PHASE
+    [*] --> LED_ON_PHASE : led_init / PAT_BOOT
+    LED_ON_PHASE --> LED_OFF_PHASE : t >= on_ms [blinking pattern] / write OFF mask
     LED_OFF_PHASE --> LED_ON_PHASE : t >= off_ms / write ON mask
-    LED_ON_PHASE --> LED_OFF_PHASE : t >= on_ms / write OFF mask
-    LED_ON_PHASE --> LED_OFF_PHASE : new pattern / reset t
-    LED_OFF_PHASE --> LED_OFF_PHASE : new pattern / reset t
+    LED_ON_PHASE --> LED_ON_PHASE : new pattern / write its ON mask, t = 0
+    LED_OFF_PHASE --> LED_ON_PHASE : new pattern / write its ON mask, t = 0
 ```
 
 ---
@@ -1010,7 +1021,7 @@ course proj/
 │   │   ├── parser_fsm.c               # FSM-2
 │   │   ├── photo_rx_fsm.c             # FSM-3 (codec callbacks + chunk handling)
 │   │   ├── shrink.c                   # Y-block walk + area averaging
-│   │   ├── button_fsm.c  led_fsm.c    # FSM-4, FSM-5
+│   │   ├── button_fsm.c  led_fsm.c    # FSM-4, FSM-5 (LED patterns chosen by session_fsm.c)
 │   │   └── (Inc/diag.h)               # g_diag counters, read with the debugger
 │   └── CM7/Core/Src/
 │       ├── main.c                     # boot, MPU + caches, calls FSM-6
@@ -1058,7 +1069,7 @@ course proj/
 | M8 | Detector on M7 | Board boxes = Mac boxes (±1 px) (`tools/check_board_detector.py`). DETECT time measured. |
 | M9 | Classifier trained | ≥ 95 % validation accuracy, confusion matrix recorded (first model: 8.4; to be retrained with more sessions) |
 | M10 | Classifier on M7 | X-CUBE-AI golden test passes (`tools/check_board_cnn.py`). CLASSIFY time measured. |
-| M11 | Integration | Green blink for the user, red for others / no face |
+| M11 | Integration | Green blink for the user, red for others / no face (done: green / red blinking and red steady on error, until the next press) |
 | M12 | Evaluation | Section 11 table completed for the report |
 
 ---

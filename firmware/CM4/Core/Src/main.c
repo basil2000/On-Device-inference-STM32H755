@@ -34,6 +34,7 @@
 #include "parser_fsm.h"
 #include "button_fsm.h"
 #include "session_fsm.h"
+#include "led_fsm.h"
 #include "photo_rx_fsm.h"
 /* USER CODE END Includes */
 
@@ -164,9 +165,8 @@ int main(void)
   parser_init();
   button_init();
   serial_init();      /* start circular DMA reception from the Mac */
+  led_init();         /* yellow on: starting */
   session_init();     /* WAIT_CM7: READY is sent once the M7 says it is ready */
-
-  uint32_t last_heartbeat = HAL_GetTick();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -194,12 +194,8 @@ int main(void)
       dispatch(&ev);
     }
 
-    /* 4) Heartbeat: green LED toggles every 500 ms without blocking. */
-    if (now - last_heartbeat >= 500U)
-    {
-      last_heartbeat += 500U;
-      HAL_GPIO_TogglePin(LED_GREEN_GPIO_Port, LED_GREEN_Pin);
-    }
+    /* 4) LEDs (FSM-5): the pattern chosen by the session state. */
+    led_tick(now);
   }
   /* USER CODE END 3 */
 }

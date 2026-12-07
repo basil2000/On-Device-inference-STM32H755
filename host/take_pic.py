@@ -130,38 +130,72 @@ def send_with_retry(ser, slot, data, on_chunk=None):
 
 
 def wait_job_result(ser, timeout_s=10.0):
-    """After the 6th photo the board hands the job to the M7, which finds the face
-    in each 160x120 slot. The board then sends (DESIGN.md 6.2):
-        FACE <slot> <x> <y> <w> <h>   or   FACE <slot> NONE     (6 lines)
-        TIME <slot> <microseconds>                               (6 lines)
-    Returns ({"faces": {slot: (x, y, w, h) or None}, "us": {slot: us}}, None)
+    """After the 6th photo the board hands the job to the M7: face detection and the
+    CNN on each 160x120 slot, then the 4-of-6 vote. The board sends (DESIGN.md 6.2):
+        FACE <slot> <x> <y> <w> <h> <score>  or  FACE <slot> NONE     (6 lines)
+        TIME <slot> <detect us> <classify us>                          (6 lines)
+        RESULT <MATCH|NO_MATCH> <yes>/6
+    score = the CNN's int8 output q, P(me) = (q + 128) / 256.
+    Returns ({"faces": {slot: (x, y, w, h) or None}, "score": {slot: q or None},
+              "us": {slot: detect us}, "us_cls": {slot: classify us},
+              "decision": "MATCH" | "NO_MATCH", "yes": n}, None)
     or (None, error text)."""
-    faces, us = {}, {}
+    faces, score, us, us_cls, result = {}, {}, {}, {}, None
     deadline = time.monotonic() + timeout_s
-    while len(faces) < NUM_PHOTOS or len(us) < NUM_PHOTOS:
+    while result is None:
         left = deadline - time.monotonic()
-        line = protocol.wait_reply(ser, lambda l: l.startswith(("FACE ", "TIME ", "ERR")), max(left, 0))
+        line = protocol.wait_reply(ser, lambda l: l.startswith(("FACE ", "TIME ", "RESULT ", "ERR")),
+                                   max(left, 0))
         if line is None:
             return None, "no result from the board"
         if line.startswith("ERR"):
             return None, f"board: {line}"
         p = line.split()
         if p[0] == "FACE":
-            faces[int(p[1])] = None if p[2] == "NONE" else tuple(int(v) for v in p[2:6])
+            slot = int(p[1])
+            faces[slot] = None if p[2] == "NONE" else tuple(int(v) for v in p[2:6])
+            score[slot] = None if p[2] == "NONE" else int(p[6])
+        elif p[0] == "TIME":
+            us[int(p[1])], us_cls[int(p[1])] = int(p[2]), int(p[3])
         else:
-            us[int(p[1])] = int(p[2])
-    return {"faces": faces, "us": us}, None
+            result = (p[1], int(p[2].split("/")[0]))
+    return {"faces": faces, "score": score, "us": us, "us_cls": us_cls,
+            "decision": result[0], "yes": result[1]}, None
+
+
+def board_threshold():
+    """The board's vote threshold (int8), from the header the training writes."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "firmware", "CM7",
+                        "Core", "Inc", "face_model.h")
+    try:
+        for line in open(path):
+            if line.startswith("#define FACE_THRESHOLD_Q"):
+                return int(line.split("(")[1].split(")")[0])
+    except OSError:
+        pass
+    return None
+
+
+def votes_me(res, slot, thr):
+    return thr is not None and res["score"].get(slot) is not None and res["score"][slot] >= thr
 
 
 def print_job_result(res, err):
     if err:
         print(f"Processing failed: {err}")
         return
-    print("M7 face detection (box in the 160x120 slot, time on the M7):")
+    thr = board_threshold()
+    print("M7 result per photo (box in the 160x120 slot, CNN score, time on the M7):")
     for slot in sorted(res["faces"]):
-        box = res["faces"][slot]
-        where = "no face" if box is None else "x={} y={} w={} h={}".format(*box)
-        print(f"  photo {slot + 1}: {where:28s} {res['us'][slot] / 1000:6.1f} ms")
+        box, q = res["faces"][slot], res["score"][slot]
+        if box is None:
+            what = "no face".ljust(44)
+        else:
+            vote = "me" if votes_me(res, slot, thr) else "not me"
+            what = "x={} y={} w={} h={}".format(*box).ljust(22) + f"P(me)={(q + 128) / 256:.2f} -> {vote}".ljust(22)
+        print(f"  photo {slot + 1}: {what} detect {res['us'][slot] / 1000:5.1f} ms, "
+              f"CNN {res['us_cls'][slot] / 1000:4.1f} ms")
+    print(f"RESULT: {res['decision']} ({res['yes']} of 6 photos voted 'me'; 4 needed)")
 
 
 def box_on_photo(box, photo_w, photo_h):
@@ -357,16 +391,18 @@ class BatchSender(threading.Thread):
                   f"{time.monotonic() - t0:.1f} s -> board: {ack}")
 
 
-def thumbnails(photos, status, sent, faces=None):
+def thumbnails(photos, status, sent, res=None):
     """The captured photos in a 3x2 grid (mirrored, like the preview) with a status bar.
     Photos already stored on the board get a green frame; faces found by the
-    board (if given) are drawn as yellow boxes."""
+    board (if res is given) are boxed: green = the CNN voted "me", red = not me."""
     tiles = []
+    thr = board_threshold()
     for i, img in enumerate(photos):
-        if faces is not None and faces.get(i):
+        if res is not None and res["faces"].get(i):
             img = img.copy()
-            x, y, w, h = (int(round(v)) for v in box_on_photo(faces[i], img.shape[1], img.shape[0]))
-            cv2.rectangle(img, (x, y), (x + w, y + h), (0, 255, 255), 8)
+            x, y, w, h = (int(round(v)) for v in box_on_photo(res["faces"][i], img.shape[1], img.shape[0]))
+            color = (0, 220, 0) if votes_me(res, i, thr) else (0, 0, 255)
+            cv2.rectangle(img, (x, y), (x + w, y + h), color, 8)
         t = cv2.resize(cv2.flip(img, 1), (320, 180))
         color = (0, 200, 0) if i < sent else (80, 80, 80)
         cv2.rectangle(t, (0, 0), (319, 179), color, 4)
@@ -395,7 +431,7 @@ def camera_session(args):
     cap = None
     stored = 0
     board_finished = False
-    faces = None
+    res = None
     try:
         # --- 1) camera: settle ~1 s while you look at it, then a burst of 6 ---
         cap = open_camera(args)
@@ -447,14 +483,13 @@ def camera_session(args):
             res, err = wait_job_result(ser)
             print_job_result(res, err)
             board_finished = res is not None
-            faces = res["faces"] if res else None
             if res:
-                found = sum(1 for b in faces.values() if b)
-                msg = f"Board found a face in {found} of 6 photos"
+                found = sum(1 for b in res["faces"].values() if b)
+                msg = f"{res['decision']}: {res['yes']}/6 voted me (faces found: {found}/6)"
             else:
                 msg = f"Processing failed: {err}"
         print(msg)
-        cv2.imshow(win, thumbnails(photos, msg, stored, faces))
+        cv2.imshow(win, thumbnails(photos, msg, stored, res))
         cv2.waitKey(4000)                     # leave the result on screen briefly
         return 0 if stored == NUM_PHOTOS else 1
     finally:

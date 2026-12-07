@@ -48,3 +48,6 @@ ml/data/
 ml/out/golden.npz
 ml/out/split.json
 ml/out/face_cnn.keras
+
+# X-CUBE-AI analysis cache written by CubeMX
+firmware/.ai/

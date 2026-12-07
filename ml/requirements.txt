@@ -5,3 +5,4 @@ numpy==2.5.5
 opencv-python-headless==5.1.0.95
 pyarrow==26.0.1
 tensorflow==2.22.0
+pyserial==3.5

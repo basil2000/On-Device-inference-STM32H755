@@ -1,0 +1,280 @@
+ST Edge AI Core v2.2.0-20266 2adc00962
+Created date          : 2026-12-07 08:31:28
+Parameters            : generate --target stm32h7 --name face -m /Users/basilvarghese/Documents/ENPM615/course proj/ml/out/face_cnn_int8.tflite --compression none --verbosity 1 --workspace /var/folders/0k/mjdbk2f56wd938744nf8x1rr0000gn/T/mxAI_workspace13553899476558314601065337186771601 --output /Users/basilvarghese/.stm32cubemx/face_output
+
+Exec/report summary (generate)
+----------------------------------------------------------------------------------------------------------------------------
+model file         :   /Users/basilvarghese/Documents/ENPM615/course proj/ml/out/face_cnn_int8.tflite                       
+type               :   tflite                                                                                               
+c_name             :   face                                                                                                 
+compression        :   none                                                                                                 
+options            :   allocate-inputs, allocate-outputs                                                                    
+optimization       :   balanced                                                                                             
+target/series      :   stm32h7                                                                                              
+workspace dir      :   /var/folders/0k/mjdbk2f56wd938744nf8x1rr0000gn/T/mxAI_workspace13553899476558314601065337186771601   
+output dir         :   /Users/basilvarghese/.stm32cubemx/face_output                                                        
+model_fmt          :   ss/sa per channel                                                                                    
+model_name         :   face_cnn_int8                                                                                        
+model_hash         :   0x3331e5592df0413e8b7f41e7bcaba66a                                                                   
+params #           :   3,505 items (3.94 KiB)                                                                               
+----------------------------------------------------------------------------------------------------------------------------
+input 1/1          :   'serving_default_crop0', int8(1x64x64x1), 4.00 KBytes, QLinear(0.003921569,-128,int8), activations   
+output 1/1         :   'nl_9', int8(1x1), 1 Bytes, QLinear(0.003906250,-128,int8), activations                              
+macc               :   205,554                                                                                              
+weights (ro)       :   4,036 B (3.94 KiB) (1 segment) / -9,984(-71.2%) vs float model                                       
+activations (rw)   :   9,932 B (9.70 KiB) (1 segment) *                                                                     
+ram (total)        :   9,932 B (9.70 KiB) = 9,932 + 0 + 0                                                                   
+----------------------------------------------------------------------------------------------------------------------------
+(*) 'input'/'output' buffers are allocated in the activations buffer
+
+Model name - face_cnn_int8
+------ ------------------------------------------------ ---------------------- ------------- -------- -------------------------------- --- --------------- ------------------ ---------------------- 
+m_id   layer (type,original)                            oshape                 param/size        macc                     connected to   | c_size          c_macc             c_type                 
+------ ------------------------------------------------ ---------------------- ------------- -------- -------------------------------- --- --------------- ------------------ ---------------------- 
+0      serving_default_crop0 (Input, )                  [b:1,h:64,w:64,c:1]                                                              | +104(+100.0%)   +73,736(+100.0%)   Conv2D_[0]             
+       conv2d_0 (Conv2D, CONV_2D)                       [b:1,h:32,w:32,c:8]    80/104          73,736            serving_default_crop0   | -104(-100.0%)   -73,736(-100.0%)   
+       nl_0_nl (Nonlinearity, CONV_2D)                  [b:1,h:32,w:32,c:8]                     8,192                         conv2d_0   |                 -8,192(-100.0%)    
+------ ------------------------------------------------ ---------------------- ------------- -------- -------------------------------- --- --------------- ------------------ ---------------------- 
+1      conv2d_1 (Conv2D, DEPTHWISE_CONV_2D)             [b:1,h:16,w:16,c:8]    80/104          18,440                          nl_0_nl   |                                    Pad_/Conv2D_[1, 2]     
+       nl_1_nl (Nonlinearity, DEPTHWISE_CONV_2D)        [b:1,h:16,w:16,c:8]                     2,048                         conv2d_1   |                 -2,048(-100.0%)    
+------ ------------------------------------------------ ---------------------- ------------- -------- -------------------------------- --- --------------- ------------------ ---------------------- 
+2      conv2d_2 (Conv2D, CONV_2D)                       [b:1,h:16,w:16,c:16]   144/192         32,784                          nl_1_nl   |                                    Conv2D_[3]             
+       nl_2_nl (Nonlinearity, CONV_2D)                  [b:1,h:16,w:16,c:16]                    4,096                         conv2d_2   |                 -4,096(-100.0%)    
+------ ------------------------------------------------ ---------------------- ------------- -------- -------------------------------- --- --------------- ------------------ ---------------------- 
+3      conv2d_3 (Conv2D, DEPTHWISE_CONV_2D)             [b:1,h:8,w:8,c:16]     160/208          9,232                          nl_2_nl   |                                    Pad_/Conv2D_[4, 5]     
+       nl_3_nl (Nonlinearity, DEPTHWISE_CONV_2D)        [b:1,h:8,w:8,c:16]                      1,024                         conv2d_3   |                 -1,024(-100.0%)    
+------ ------------------------------------------------ ---------------------- ------------- -------- -------------------------------- --- --------------- ------------------ ---------------------- 
+4      conv2d_4 (Conv2D, CONV_2D)                       [b:1,h:8,w:8,c:32]     544/640         32,800                          nl_3_nl   |                                    Conv2D_[6]             
+       nl_4_nl (Nonlinearity, CONV_2D)                  [b:1,h:8,w:8,c:32]                      2,048                         conv2d_4   |                 -2,048(-100.0%)    
+------ ------------------------------------------------ ---------------------- ------------- -------- -------------------------------- --- --------------- ------------------ ---------------------- 
+5      conv2d_5 (Conv2D, DEPTHWISE_CONV_2D)             [b:1,h:4,w:4,c:32]     320/416          4,640                          nl_4_nl   |                                    Pad_/Conv2D_[7, 8]     
+       nl_5_nl (Nonlinearity, DEPTHWISE_CONV_2D)        [b:1,h:4,w:4,c:32]                        512                         conv2d_5   |                 -512(-100.0%)      
+------ ------------------------------------------------ ---------------------- ------------- -------- -------------------------------- --- --------------- ------------------ ---------------------- 
+6      conv2d_6 (Conv2D, CONV_2D)                       [b:1,h:4,w:4,c:64]     2,112/2,304     32,832                          nl_5_nl   |                                    Conv2D_[9]             
+       nl_6_nl (Nonlinearity, CONV_2D)                  [b:1,h:4,w:4,c:64]                      1,024                         conv2d_6   |                 -1,024(-100.0%)    
+------ ------------------------------------------------ ---------------------- ------------- -------- -------------------------------- --- --------------- ------------------ ---------------------- 
+7      pool_7 (Pool, MEAN)                              [b:1,h:1,w:1,c:64]                      1,024                          nl_6_nl   |                                    Pool_[10]              
+       reshape_7_reshape (Reshape, MEAN)                [b:1,c:64]                                                              pool_7   |                                    
+------ ------------------------------------------------ ---------------------- ------------- -------- -------------------------------- --- --------------- ------------------ ---------------------- 
+8      face_cnn_p_me_MatMul (Placeholder, )             [b:1,c:64]             64/64                                                     | +4(+6.2%)       +65(+100.0%)       Dense_[11]             
+       face_cnn_p_me_Bias..VariableOp (Placeholder, )   [b:1]                  1/4                                                       | -4(-100.0%)                        
+       gemm_8 (Gemm, FULLY_CONNECTED)                   [b:1,c:1]                                  65                reshape_7_reshape   |                 -65(-100.0%)       
+                                                                                                                  face_cnn_p_me_MatMul   | 
+                                                                                                        face_cnn_p_me_Bias..VariableOp   | 
+------ ------------------------------------------------ ---------------------- ------------- -------- -------------------------------- --- --------------- ------------------ ---------------------- 
+9      nl_9 (Nonlinearity, LOGISTIC)                    [b:1,c:1]                                  10                           gemm_8   |                 -9(-90.0%)         Nonlinearity_[o][12]   
+------ ------------------------------------------------ ---------------------- ------------- -------- -------------------------------- --- --------------- ------------------ ---------------------- 
+model/c-model: macc=224,507/205,554 -18,953(-8.4%) weights=4,036/4,036  activations=--/9,932 io=--/0
+
+
+
+Generated C-graph summary
+------------------------------------------------------------------------------------------------------------------------
+model name            : face_cnn_int8
+c-name                : face
+c-node #              : 13
+c-array #             : 38
+activations size      : 9932 (1 segment)
+weights size          : 4036 (1 segment)
+macc                  : 205554
+inputs                : ['serving_default_crop0_output']
+outputs               : ['nl_9_output']
+
+C-Arrays (38)
+------ ------------------------------ ----------- ------------------------- ----------- --------- 
+c_id   name (*_array)                 item/size   domain/mem-pool           c-type      comment   
+------ ------------------------------ ----------- ------------------------- ----------- --------- 
+0      conv2d_0_bias                  8/32        weights/weights           const s32             
+1      conv2d_0_output                8192/8192   activations/**default**   s8                    
+2      conv2d_0_scratch0              292/292     activations/**default**   s8                    
+3      conv2d_0_weights               72/72       weights/weights           const s8              
+4      conv2d_1_bias                  8/32        weights/weights           const s32             
+5      conv2d_1_output                2048/2048   activations/**default**   s8                    
+6      conv2d_1_pad_before_output     9248/9248   activations/**default**   s8                    
+7      conv2d_1_scratch0              297/297     activations/**default**   s8                    
+8      conv2d_1_weights               72/72       weights/weights           const s8              
+9      conv2d_2_bias                  16/64       weights/weights           const s32             
+10     conv2d_2_output                4096/4096   activations/**default**   s8                    
+11     conv2d_2_scratch0              192/192     activations/**default**   s8                    
+12     conv2d_2_weights               128/128     weights/weights           const s8              
+13     conv2d_3_bias                  16/64       weights/weights           const s32             
+14     conv2d_3_output                1024/1024   activations/**default**   s8                    
+15     conv2d_3_pad_before_output     5184/5184   activations/**default**   s8                    
+16     conv2d_3_scratch0              593/593     activations/**default**   s8                    
+17     conv2d_3_weights               144/144     weights/weights           const s8              
+18     conv2d_4_bias                  32/128      weights/weights           const s32             
+19     conv2d_4_output                2048/2048   activations/**default**   s8                    
+20     conv2d_4_scratch0              384/384     activations/**default**   s8                    
+21     conv2d_4_weights               512/512     weights/weights           const s8              
+22     conv2d_5_bias                  32/128      weights/weights           const s32             
+23     conv2d_5_output                512/512     activations/**default**   s8                    
+24     conv2d_5_pad_before_output     3200/3200   activations/**default**   s8                    
+25     conv2d_5_scratch0              1185/1185   activations/**default**   s8                    
+26     conv2d_5_weights               288/288     weights/weights           const s8              
+27     conv2d_6_bias                  64/256      weights/weights           const s32             
+28     conv2d_6_output                1024/1024   activations/**default**   s8                    
+29     conv2d_6_scratch0              768/768     activations/**default**   s8                    
+30     conv2d_6_weights               2048/2048   weights/weights           const s8              
+31     gemm_8_bias                    1/4         weights/weights           const s32             
+32     gemm_8_output                  1/1         activations/**default**   s8                    
+33     gemm_8_scratch0                64/128      activations/**default**   s16                   
+34     gemm_8_weights                 64/64       weights/weights           const s8              
+35     nl_9_output                    1/1         activations/**default**   s8          /output   
+36     pool_7_output                  64/64       activations/**default**   s8                    
+37     serving_default_crop0_output   4096/4096   activations/**default**   s8          /input    
+------ ------------------------------ ----------- ------------------------- ----------- --------- 
+
+C-Layers (13)
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+c_id   name (*_layer)        id   layer_type      macc    rom    tensors                           shape (array id)        
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+0      conv2d_0              0    Conv2D          73736   104    I: serving_default_crop0_output   int8(1x64x64x1) (37)    
+                                                                 S: conv2d_0_scratch0                                      
+                                                                 W: conv2d_0_weights               int8(8x3x3x1) (3)       
+                                                                 W: conv2d_0_bias                  int32(8) (0)            
+                                                                 O: conv2d_0_output                int8(1x32x32x8) (1)     
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+1      conv2d_1_pad_before   1    Pad             0       0      I: conv2d_0_output                int8(1x32x32x8) (1)     
+                                                                 O: conv2d_1_pad_before_output     int8(1x34x34x8) (6)     
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+2      conv2d_1              1    Conv2D          18440   104    I: conv2d_1_pad_before_output     int8(1x34x34x8) (6)     
+                                                                 S: conv2d_1_scratch0                                      
+                                                                 W: conv2d_1_weights               int8(1x3x3x8) (8)       
+                                                                 W: conv2d_1_bias                  int32(8) (4)            
+                                                                 O: conv2d_1_output                int8(1x16x16x8) (5)     
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+3      conv2d_2              2    Conv2D          32784   192    I: conv2d_1_output                int8(1x16x16x8) (5)     
+                                                                 S: conv2d_2_scratch0                                      
+                                                                 W: conv2d_2_weights               int8(16x1x1x8) (12)     
+                                                                 W: conv2d_2_bias                  int32(16) (9)           
+                                                                 O: conv2d_2_output                int8(1x16x16x16) (10)   
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+4      conv2d_3_pad_before   3    Pad             0       0      I: conv2d_2_output                int8(1x16x16x16) (10)   
+                                                                 O: conv2d_3_pad_before_output     int8(1x18x18x16) (15)   
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+5      conv2d_3              3    Conv2D          9232    208    I: conv2d_3_pad_before_output     int8(1x18x18x16) (15)   
+                                                                 S: conv2d_3_scratch0                                      
+                                                                 W: conv2d_3_weights               int8(1x3x3x16) (17)     
+                                                                 W: conv2d_3_bias                  int32(16) (13)          
+                                                                 O: conv2d_3_output                int8(1x8x8x16) (14)     
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+6      conv2d_4              4    Conv2D          32800   640    I: conv2d_3_output                int8(1x8x8x16) (14)     
+                                                                 S: conv2d_4_scratch0                                      
+                                                                 W: conv2d_4_weights               int8(32x1x1x16) (21)    
+                                                                 W: conv2d_4_bias                  int32(32) (18)          
+                                                                 O: conv2d_4_output                int8(1x8x8x32) (19)     
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+7      conv2d_5_pad_before   5    Pad             0       0      I: conv2d_4_output                int8(1x8x8x32) (19)     
+                                                                 O: conv2d_5_pad_before_output     int8(1x10x10x32) (24)   
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+8      conv2d_5              5    Conv2D          4640    416    I: conv2d_5_pad_before_output     int8(1x10x10x32) (24)   
+                                                                 S: conv2d_5_scratch0                                      
+                                                                 W: conv2d_5_weights               int8(1x3x3x32) (26)     
+                                                                 W: conv2d_5_bias                  int32(32) (22)          
+                                                                 O: conv2d_5_output                int8(1x4x4x32) (23)     
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+9      conv2d_6              6    Conv2D          32832   2304   I: conv2d_5_output                int8(1x4x4x32) (23)     
+                                                                 S: conv2d_6_scratch0                                      
+                                                                 W: conv2d_6_weights               int8(64x1x1x32) (30)    
+                                                                 W: conv2d_6_bias                  int32(64) (27)          
+                                                                 O: conv2d_6_output                int8(1x4x4x64) (28)     
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+10     pool_7                7    Pool            1024    0      I: conv2d_6_output                int8(1x4x4x64) (28)     
+                                                                 O: pool_7_output                  int8(1x1x1x64) (36)     
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+11     gemm_8                8    Dense           65      68     I: pool_7_output                  int8(1x1x1x64) (36)     
+                                                                 S: gemm_8_scratch0                                        
+                                                                 W: gemm_8_weights                 int8(1x64) (34)         
+                                                                 W: gemm_8_bias                    int32(1) (31)           
+                                                                 O: gemm_8_output                  int8(1x1) (32)          
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+12     nl_9                  9    Nonlinearity    1       0      I: gemm_8_output                  int8(1x1) (32)          
+                                                                 O: nl_9_output                    int8(1x1) (35)          
+------ --------------------- ---- --------------- ------- ------ --------------------------------- ----------------------- 
+
+
+
+Number of operations per c-layer
+------- ------ --------------------------- --------- ------------ 
+c_id    m_id   name (type)                       #op         type 
+------- ------ --------------------------- --------- ------------ 
+0       0      conv2d_0 (Conv2D)              73,736   smul_s8_s8 
+1       1      conv2d_1_pad_before (Pad)           0   smul_s8_s8 
+2       1      conv2d_1 (Conv2D)              18,440   smul_s8_s8 
+3       2      conv2d_2 (Conv2D)              32,784   smul_s8_s8 
+4       3      conv2d_3_pad_before (Pad)           0   smul_s8_s8 
+5       3      conv2d_3 (Conv2D)               9,232   smul_s8_s8 
+6       4      conv2d_4 (Conv2D)              32,800   smul_s8_s8 
+7       5      conv2d_5_pad_before (Pad)           0   smul_s8_s8 
+8       5      conv2d_5 (Conv2D)               4,640   smul_s8_s8 
+9       6      conv2d_6 (Conv2D)              32,832   smul_s8_s8 
+10      7      pool_7 (Pool)                   1,024   smul_s8_s8 
+11      8      gemm_8 (Dense)                     65   smul_s8_s8 
+12      9      nl_9 (Nonlinearity)                 1     op_s8_s8 
+------- ------ --------------------------- --------- ------------ 
+total                                        205,554 
+
+Number of operation types
+---------------- --------- ----------- 
+operation type           #           % 
+---------------- --------- ----------- 
+smul_s8_s8         205,553      100.0% 
+op_s8_s8                 1        0.0% 
+
+Complexity report (model)
+------ ----------------------- ------------------------- ------------------------- -------- 
+m_id   name                    c_macc                    c_rom                     c_id     
+------ ----------------------- ------------------------- ------------------------- -------- 
+0      serving_default_crop0   ||||||||||||||||  35.9%   |                  2.6%   [0]      
+1      conv2d_1                ||||               9.0%   |                  2.6%   [1, 2]   
+2      conv2d_2                |||||||           15.9%   ||                 4.8%   [3]      
+3      conv2d_3                ||                 4.5%   ||                 5.2%   [4, 5]   
+4      conv2d_4                |||||||           16.0%   |||||             15.9%   [6]      
+5      conv2d_5                |                  2.3%   |||               10.3%   [7, 8]   
+6      conv2d_6                |||||||           16.0%   ||||||||||||||||  57.1%   [9]      
+7      pool_7                  |                  0.5%   |                  0.0%   [10]     
+8      face_cnn_p_me_MatMul    |                  0.0%   |                  1.7%   [11]     
+9      nl_9                    |                  0.0%   |                  0.0%   [12]     
+------ ----------------------- ------------------------- ------------------------- -------- 
+macc=205,554 weights=4,036 act=9,932 ram_io=0
+ 
+ Requested memory size by section - "stm32h7" target
+ ------------------------------ -------- -------- ------- -------- 
+ module                             text   rodata    data      bss 
+ ------------------------------ -------- -------- ------- -------- 
+ NetworkRuntime1020_CM7_GCC.a     25,288        0       0        0 
+ face.o                              968    1,734   4,748      264 
+ face_data.o                          48       16      88        0 
+ lib (toolchain)*                    104        0       0        0 
+ ------------------------------ -------- -------- ------- -------- 
+ RT total**                       26,408    1,750   4,836      264 
+ ------------------------------ -------- -------- ------- -------- 
+ weights                               0    4,040       0        0 
+ activations                           0        0       0    9,932 
+ io                                    0        0       0        0 
+ ------------------------------ -------- -------- ------- -------- 
+ TOTAL                            26,408    5,790   4,836   10,196 
+ ------------------------------ -------- -------- ------- -------- 
+ *  toolchain objects (libm/libgcc*)
+ ** RT AI runtime objects (kernels+infrastructure)
+  
+  Summary - "stm32h7" target
+  ---------------------------------------------------
+               FLASH (ro)      %*   RAM (rw)       % 
+  ---------------------------------------------------
+  RT total         32,994   89.1%      5,100   33.9% 
+  ---------------------------------------------------
+  TOTAL            37,034             15,032         
+  ---------------------------------------------------
+  *  rt/total
+
+
+Generated files (7)
+------------------------------------------------------------------ 
+/Users/basilvarghese/.stm32cubemx/face_output/face_data_params.h   
+/Users/basilvarghese/.stm32cubemx/face_output/face_data_params.c   
+/Users/basilvarghese/.stm32cubemx/face_output/face_data.h          
+/Users/basilvarghese/.stm32cubemx/face_output/face_data.c          
+/Users/basilvarghese/.stm32cubemx/face_output/face_config.h        
+/Users/basilvarghese/.stm32cubemx/face_output/face.h               
+/Users/basilvarghese/.stm32cubemx/face_output/face.c               

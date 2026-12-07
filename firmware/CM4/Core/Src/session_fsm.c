@@ -19,10 +19,11 @@
   *                                                ring HSEM_JOB, PROC_WAIT
   *    #10 ARMED       EV_BTN / CANCEL          -> FSM-3 abort, CANCELLED, IDLE
   *    #11 ARMED       60 s without data        -> FSM-3 abort, ERR TIMEOUT, ERROR
-  *    #12 PROC_WAIT   EV_RESULT [DONE]         -> send results, SHOW_RESULT
-  *                                                (M8: 6 x "FACE <slot> x y w h | NONE",
-  *                                                 6 x "TIME <slot> <us>"; the score
-  *                                                 and the RESULT line come with the CNN)
+  *    #12 PROC_WAIT   EV_RESULT [DONE]         -> send results, SHOW_RESULT:
+  *                                                6 x "FACE <slot> x y w h <score>" or
+  *                                                    "FACE <slot> NONE",
+  *                                                6 x "TIME <slot> <detect us> <classify us>",
+  *                                                "RESULT <MATCH|NO_MATCH> <yes>/6"
   *    #13 PROC_WAIT   EV_RESULT [ERROR] / 5 s  -> ERR PROC, ERROR
   *    #14 PROC_WAIT   PHOTO_* frame            -> NAK <slot> - BUSY
   *    #15 PROC_WAIT   EV_BTN                   -> ignored
@@ -218,22 +219,28 @@ static void on_result(void)                                      /* rows 12, 13 
   if (SHARED_CTRL->status == JOB_DONE)
   {
     char line[48];
-    for (uint32_t i = 0; i < NUM_SLOTS; i++)      /* DESIGN.md 6.2 (score added with the CNN) */
+    for (uint32_t i = 0; i < NUM_SLOTS; i++)      /* DESIGN.md 6.2 */
     {
       const volatile face_box_t *b = &SHARED_CTRL->box[i];
       if (b->found)
-        snprintf(line, sizeof(line), "FACE %u %u %u %u %u", (unsigned)i,
-                 (unsigned)b->x, (unsigned)b->y, (unsigned)b->w, (unsigned)b->h);
+        snprintf(line, sizeof(line), "FACE %u %u %u %u %u %d", (unsigned)i,
+                 (unsigned)b->x, (unsigned)b->y, (unsigned)b->w, (unsigned)b->h,
+                 (int)SHARED_CTRL->score_q[i]);
       else
         snprintf(line, sizeof(line), "FACE %u NONE", (unsigned)i);
       serial_send_line(line);
     }
     for (uint32_t i = 0; i < NUM_SLOTS; i++)      /* M7 time per photo (DWT, 400 MHz) */
     {
-      snprintf(line, sizeof(line), "TIME %u %lu", (unsigned)i,
-               (unsigned long)(SHARED_CTRL->detect_cycles[i] / 400U));
+      snprintf(line, sizeof(line), "TIME %u %lu %lu", (unsigned)i,
+               (unsigned long)(SHARED_CTRL->detect_cycles[i] / 400U),
+               (unsigned long)(SHARED_CTRL->classify_cycles[i] / 400U));
       serial_send_line(line);
     }
+    snprintf(line, sizeof(line), "RESULT %s %u/6",
+             SHARED_CTRL->decision == DEC_MATCH ? "MATCH" : "NO_MATCH",
+             (unsigned)SHARED_CTRL->yes_votes);
+    serial_send_line(line);
     enter(S_SHOW_RESULT);
   }
   else

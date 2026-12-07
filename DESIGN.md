@@ -218,10 +218,10 @@ the M4 could not keep up with the JPEG codec interrupt.
 
 | Region | Address | Size | Contents |
 |--------|---------|------|----------|
-| Flash bank 1 | 0x0800_0000 | 1 MB | M7 code + Haar cascade tables (~114 KB) + CNN weights (~20–40 KB) |
+| Flash bank 1 | 0x0800_0000 | 1 MB | M7 code + Haar cascade tables (~114 KB) + CNN weights (4 KB) + X-CUBE-AI runtime (~32 KB); 163 KB in total |
 | Flash bank 2 | 0x0810_0000 | 1 MB | M4 code |
-| DTCM | 0x2000_0000 | 128 KB | not used yet (planned: CNN activations) |
-| AXI SRAM | 0x2400_0000 | 512 KB | M7 variables, stack and vision buffers (~290 KB, see 5.2) |
+| DTCM | 0x2000_0000 | 128 KB | M7 stack (+ heap), from the top down |
+| AXI SRAM | 0x2400_0000 | 512 KB | M7 variables, vision buffers and CNN buffers (~305 KB, see 5.2) |
 | **SRAM1** | 0x3000_0000 | 128 KB | **6 image slots** (6 × 19 200 B = 115 200 B), shared with M7 |
 | SRAM2 | 0x3002_0000 | 128 KB | M4 private: UART ring, chunk buffers, shrink accumulators, stack |
 | SRAM3 | 0x3004_0000 | 32 KB | M4: JPEG decoder output buffers |
@@ -239,8 +239,9 @@ the M4 could not keep up with the JPEG codec interrupt.
 | M4 stack + data | SRAM2 | ~16 KB |
 | JPEG output buffers (2 × 12 288 B) | SRAM3 | 24.6 KB |
 | M7 vision buffers: 2 integral images with 161-entry rows (156 KB), hit list + grouping arrays for up to 2048 hits (90 KB), pyramid level (19 KB), copy of the slot (19 KB) | AXI SRAM | ~286 KB |
-| CNN activations | DTCM | ~40 KB |
-| **Total** | | **≈ 570 KB of ~1 MB** |
+| CNN: activation buffer (incl. its 4 KB input) 9.7 KB + runtime 5 KB + 64×64 crop 4 KB | AXI SRAM | ~19 KB |
+| M7 stack + heap | DTCM | 4 KB reserved (heap/stack check), the rest of DTCM free |
+| **Total** | | **≈ 550 KB of ~1 MB** |
 
 The hit list is sized generously (a 160×120 photo gives about 100 raw hits); it can
 shrink if the CNN needs the room.
@@ -351,9 +352,9 @@ Every frame has the same layout:
 | `ACK <slot> <W>x<H>` | Photo fully decoded, shrunk and stored (reports original size) |
 | `NAK <slot> <seq\|-> <reason>` | Rejected. Reasons: `CRC`, `SEQ`, `HDR`, `TIMEOUT`, `NOT_ARMED`, `BUSY`, `FORMAT` (e.g. progressive), `TOO_LARGE`, `JPEG` (decode error), `FILECRC`, `EMPTY` (DUMP of a slot with no photo) |
 | `DUMP <slot> 19200` + raw bytes | Debug image readback |
-| `FACE <slot> <x> <y> <w> <h> <score>` / `FACE <slot> NONE` | Detection result per photo, box in 160×120 coordinates; 6 lines after the job. Until the CNN exists (M10) the line has no `<score>`. |
-| `RESULT <MATCH\|NO_MATCH> <yes>/6` | Final decision |
-| `TIME <slot> <µs>` | M7 time for the photo (DWT cycle counter / 400); 6 lines after the FACE lines |
+| `FACE <slot> <x> <y> <w> <h> <score>` / `FACE <slot> NONE` | Result per photo, 6 lines after the job: face box in 160×120 coordinates and the CNN's int8 output `score` (−128…127, P(me) = (score + 128) / 256) |
+| `TIME <slot> <detect µs> <classify µs>` | M7 time for the photo (DWT cycle counter / 400): detection, then crop + CNN; 6 lines after the FACE lines |
+| `RESULT <MATCH\|NO_MATCH> <yes>/6` | Final decision, after the TIME lines |
 | `CANCELLED` / `ERR <reason>` | Session ended early |
 
 ### 6.3 Rules
@@ -624,8 +625,8 @@ stateDiagram-v2
 | # | Current | Event / Condition | Action | Next |
 |---|---------|-------------------|--------|------|
 | 1 | BOOT | reset | 400 MHz clocks (4.1), MPU, I/D-cache on, release M4 | INIT |
-| 2 | INIT | cascade magic OK, `ai_network_create_and_init()` OK | — | SELF_TEST |
-| 3 | SELF_TEST | golden 160×120 image → expected box (±1 px) and score (±1) | — | READY |
+| 2 | INIT | `ai_face_create_and_init()` OK | — | SELF_TEST |
+| 3 | SELF_TEST | golden 160×120 image → expected box (±1 px) and score (±1) | — (done from the Mac instead, see notes) | READY |
 | 4 | READY | — | `cm7_ready=1`, `__DMB()`, ring HSEM 0, enable notify on HSEM 1 | WAIT_JOB |
 | 5 | WAIT_JOB | HSEM 1 notification | — | PREPARE |
 | 6 | PREPARE | `magic` OK and `slot_valid_mask == 0x3F` | `status=RUNNING` | PROCESS |
@@ -634,16 +635,27 @@ stateDiagram-v2
 | 9 | PUBLISH | — | `status=DONE`, `__DMB()`, ring HSEM 2 | WAIT_JOB |
 
 Implementation notes (`CM7/Core/Src/job_fsm.c`):
-- **M8 version:** PROCESS runs EQUALIZE, DETECT and GROUP of FSM-7 on each slot and keeps
-  the largest face (`box[i]`, time in `detect_cycles[i]`); CROP / CLASSIFY, INIT /
-  SELF_TEST and DECIDE come with the CNN. Each slot is first copied into M7 memory (AXI
-  SRAM, cached), because the detector reads the image many times. (M6 checked the
-  hand-over with a CRC-32 of each slot: ~763 µs per slot.)
+- **M10 version:** INIT creates the X-CUBE-AI network `face`. If that fails the M7 never
+  sets `cm7_ready`, so the M4 reports `ERR CM7` (FAULT). PROCESS runs all of FSM-7 on each
+  slot: copy the slot into M7 memory (AXI SRAM, cached, because the detector reads it many
+  times), EQUALIZE, DETECT + GROUP, keep the largest face, CROP + NORMALIZE, CLASSIFY
+  (`score_q[i]`; -128 when there is no face). Times: `detect_cycles[i]`,
+  `classify_cycles[i]`. DECIDE: a photo votes "me" if it has a face and
+  `score_q >= FACE_THRESHOLD_Q` (`CM7/Core/Inc/face_model.h`, written by
+  `ml/export_tflite.py`); MATCH if `yes_votes >= 4`.
+- **SELF_TEST is done from the Mac** (`tools/check_board_cnn.py`): the board's boxes and
+  scores for 6 real photos must equal what the Mac computes from DUMPs of the same slots
+  with the same C code and the TFLite int8 model. This tests more than one stored golden
+  image could, and keeps face crops out of the firmware.
+- (M6 checked the hand-over with a CRC-32 of each slot: ~763 µs per slot.)
 - The M7 enables the **D2 SRAM1 clock** before reading the slots.
 - WAIT_JOB sleeps with `WFI`. `HAL_DBGMCU_EnableDBGSleepMode()` keeps the debug clocks
   running in sleep; without it the programmer / debugger cannot reach the M7.
-- The MPU and caches are switched on after the boot-sync wait, so a faster (cached)
-  loop cannot shorten that wait.
+- Caches: since X-CUBE-AI was added, CubeMX switches the I- and D-cache on at the very
+  start of `main()` (its "CPU cache" option, set by X-CUBE-AI). ST's own templates do the
+  same; the boot-sync wait still has plenty of time. `job_mpu_and_caches()` then sets up
+  the MPU (SRAM4 non-cacheable) and cleans + invalidates the D-cache, so no line cached
+  before the MPU setup survives. Its own cache-enable calls return at once.
 
 ---
 
@@ -668,11 +680,11 @@ stateDiagram-v2
 |-------|--------------|---------------------|
 | EQUALIZE | Histogram → lookup table remap. Evens out lighting. | < 1 ms |
 | INTEGRAL | `ii` and `ii_sq` in one pass, so any rectangle sum takes 4 reads | < 1 ms |
-| DETECT | Viola-Jones sliding window (below) | **measured ~99 ms** (M8, see below) |
+| DETECT | Viola-Jones sliding window (below) | **measured 82–128 ms** for faces at webcam distance (31–43 px); **146–192 ms** for 71–77 px faces (LFW photos), because more windows pass the early stages. See below. |
 | GROUP | Merge overlapping hits, keep the biggest group (≥ 3 hits) | < 1 ms |
 | CROP | Square around the box, grown by 15 % of its side on every side, bilinear resize to 64×64 (integer maths; pixels outside the image repeat the edge). `Common/vision/crop.c`, also used on the Mac to make the training crops | < 1 ms |
 | NORMALIZE | Equalise crop (inside `vj_crop`), u8 → int8 (`x − 128`) | < 1 ms |
-| CLASSIFY | X-CUBE-AI `ai_network_run()` | ~2–10 ms (**measure**) |
+| CLASSIFY | X-CUBE-AI `ai_face_run()`, 205 554 MACC | **measured 3.0 ms** (M10) |
 
 **Viola-Jones cascade evaluation** (`firmware/Common/vision/haar_detect.c`, implemented the
 way OpenCV 4 `CascadeClassifier::detectMultiScale` works, so the boxes can be checked against it)
@@ -788,9 +800,10 @@ stateDiagram-v2
   (*System Settings → Privacy & Security → Camera*).
 - Face boxes come back in 160×120 coordinates. The Mac maps them back (× scale + crop
   offset) to draw them on the original photo.
-- **M8 version:** until the CNN exists there is no score and no RESULT line;
-  WAIT_RESULT ends once all 6 FACE and 6 TIME lines have arrived. The script prints the box
-  and M7 time per photo and draws the boxes (yellow) on the thumbnails.
+- Result: per photo the box, P(me), the vote and both M7 times, then the RESULT line.
+  On the thumbnails, boxes are green for a "me" vote and red for "not me". The script reads
+  the threshold from `firmware/CM7/Core/Inc/face_model.h` to colour the boxes; the board's
+  RESULT line is the actual decision.
 - Fallback: `--files a.jpg b.jpg …` sends existing JPEG files instead of using the webcam.
 
 ---
@@ -893,12 +906,38 @@ its own environment `.venv-ml` (`ml/requirements.txt`, TensorFlow 2.22).
   - Input: scale 1/255, zero point −128, so the M7 feeds **`pixel − 128`**.
   - Output: scale 1/256, zero point −128: P(me) = (q + 128) / 256.
   - int8 vs float model on the validation crops: mean score difference 0.001, max 0.10.
-- Import the `.tflite` into **X-CUBE-AI** in STM32CubeIDE for the **CM7 project only**.
-  Retraining with more photos only changes this file (and the threshold in
-  `ml/out/model_info.json`) as long as the layers stay the same.
+- **X-CUBE-AI 10.2.1** (CubeMX → Software Packs; installed with a myST login), **CM7
+  only**, network name `face`, TFLite, STM32Cube.AI MCU runtime, no compression, balanced.
+  Analysis (ST Edge AI Core 2.2): 205 554 MACC, weights 4.0 KB + runtime library 32 KB of
+  flash, activations 9.7 KB (input and output inside them) + 5 KB runtime RAM.
+  "Validate on desktop" (generated C code vs TFLite on 10 random inputs): error exactly 0.
+  Generated files: `CM7/X-CUBE-AI/App/face*.c/h` (graph + weights) and
+  `Middlewares/ST/AI` (headers + `NetworkRuntime1020_CM7_GCC.a`).
+- CubeMX quirks when generating (checked, README "After regenerating"):
+  - it did not add `X-CUBE-AI` to the M7 project's source folders, so `face.c` was not
+    compiled; added in `CM7/.cproject`;
+  - it moved the M7 heap/stack check to DTCM but left the stack start in AXI SRAM; the
+    stack now starts at the top of DTCM too (`_estack`, M7 linker script);
+  - it offered to "fix non-optimal clock parameters": declined, since that would raise the
+    clocks beyond what the direct-SMPS supply allows (4.1).
+- **Retraining** with more photos changes only the `.tflite` and the threshold
+  (`face_model.h`) as long as the layers stay the same: re-run `make_crops.py`,
+  `train.py`, `export_tflite.py`, then regenerate `CM7/X-CUBE-AI/App` from the new
+  `.tflite` (CubeMX, or the pack's `stedgeai generate` command line), rebuild, and re-run
+  `tools/check_board_cnn.py`.
 - **Golden tests:** (1) a JPEG + the expected 160×120 output from `shrink.py`, compared using
   the board's `DUMP` command; (2) validation crops + the int8 output they must give
-  (`ml/out/golden.npz`, git-ignored because it holds face crops), checked by the M7 SELF_TEST.
+  (`ml/out/golden.npz`, git-ignored because it holds face crops); (3) on the board,
+  `tools/check_board_cnn.py` (7.6).
+
+**On the board (M10):** `tools/check_board_cnn.py --mix` (3 of your photos + 3 LFW
+photos): boxes and int8 scores of all 6 identical to the Mac's (yours 127, LFW −128),
+`RESULT NO_MATCH 3/6` on both sides; CLASSIFY 3.04–3.05 ms per photo.
+
+**First live test (M10):** you in front of the camera on a later day, closer (faces 39–43
+px instead of 34–38) and in different light: P(me) 0.07–0.44 on all 6 photos, below the
+threshold, so `NO_MATCH 0/6` (LFW strangers score 0.00). As expected from section 8.4's
+warning, the model knows you only from one sitting; it needs photos from more sessions.
 
 **First model (preliminary):** threshold q ≥ 82 (P(me) ≥ 0.82), chosen on the validation set
 as the threshold with the fewest errors on both classes (middle of the tied range).
@@ -947,15 +986,17 @@ course proj/
 │   │   └── (Inc/diag.h)               # g_diag counters, read with the debugger
 │   └── CM7/Core/Src/
 │       ├── main.c                     # boot, MPU + caches, calls FSM-6
-│       ├── job_fsm.c                  # FSM-6 job controller
-│       ├── pipeline.c                 # FSM-7
-│       └── X-CUBE-AI/App/             # generated network files
+│       ├── job_fsm.c                  # FSM-6 job controller + FSM-7 (detect, crop, CNN, vote)
+│       ├── (Inc/face_model.h)         # CNN threshold, written by ml/export_tflite.py
+│       └── ../X-CUBE-AI/App/          # generated network "face" (graph + weights)
+│   (Middlewares/ST/AI/                # X-CUBE-AI runtime library + headers, M7 only)
 ├── tools/
 │   ├── shrink.py                      # Python copy of the M4 shrink (for training + tests)
 │   ├── cascade_to_c.py                # OpenCV XML → C arrays
 │   ├── vision_cli/                    # Mac build of Common/vision (Makefile + vision_cli.c)
 │   ├── test_detector.py               # our detector vs OpenCV, IoU per photo (M7)
 │   ├── check_board_detector.py        # board boxes vs Mac boxes on the same slots + M7 time (M8)
+│   ├── check_board_cnn.py             # board boxes + CNN scores = Mac + TFLite, exactly (M10)
 │   └── requirements-ref.txt           # OpenCV 4 reference environment (.venv-cv4)
 ├── host/
 │   ├── take_pic.py                    # FSM-8: webcam capture → JPEG → sender
@@ -988,7 +1029,7 @@ course proj/
 | M7 | Vision lib on Mac | `vision_cli` boxes match OpenCV `detectMultiScale` (IoU ≥ 0.7) on 50 images |
 | M8 | Detector on M7 | Board boxes = Mac boxes (±1 px) (`tools/check_board_detector.py`). DETECT time measured. |
 | M9 | Classifier trained | ≥ 95 % validation accuracy, confusion matrix recorded (first model: 8.4; to be retrained with more sessions) |
-| M10 | Classifier on M7 | X-CUBE-AI golden test passes. CLASSIFY time measured. |
+| M10 | Classifier on M7 | X-CUBE-AI golden test passes (`tools/check_board_cnn.py`). CLASSIFY time measured. |
 | M11 | Integration | Green blink for the user, red for others / no face |
 | M12 | Evaluation | Section 11 table completed for the report |
 

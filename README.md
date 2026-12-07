@@ -7,7 +7,8 @@ All image processing happens on the microcontroller; the Mac only takes the phot
 
 - **Cortex-M4 (200 MHz):** serial link, protocol, hardware JPEG decoder, shrinking to 160×120, button, LEDs
 - **Cortex-M7 (400 MHz):** job controller (gets the 6 photos from the M4, reports back),
-  face detection (Viola-Jones, ~99 ms per photo); the int8 CNN *(coming)*
+  face detection (Viola-Jones, ~100 ms per photo), 64×64 face crop, int8 CNN (X-CUBE-AI,
+  3 ms), 4-of-6 vote
 
 The full specification (requirements, protocol, memory map, state machines, milestones) is
 in **[DESIGN.md](DESIGN.md)**. This README is the practical guide: how to run it, and the
@@ -27,7 +28,8 @@ project-specific settings you need to know before changing the CubeMX project.
 | M7 Face detector on the Mac | done: our C detector = OpenCV on 64/64 photos (mean IoU 0.989) |
 | M8 Face detector on the M7 | done: board boxes = Mac boxes on the same pixels; ~99 ms per photo |
 | M9 CNN trained (first model) | done for now: 15.7 KB int8 model; preliminary, only 64 photos of you (DESIGN.md §8.4) |
-| M10-M12 | CNN on the M7 (X-CUBE-AI), integration, evaluation |
+| M10 CNN on the M7 | done: X-CUBE-AI, scores = TFLite exactly, 3 ms per photo; RESULT MATCH / NO_MATCH (the first model still rejects you in new conditions: needs more photos) |
+| M11-M12 | LEDs (green / red), evaluation |
 
 ## Quick start
 
@@ -49,8 +51,9 @@ or from the command line with STM32_Programmer_CLI.
 The script checks the board (PING), waits for the blue button, opens the **MacBook's
 built-in camera** (found by name, so an iPhone Continuity Camera is never picked), takes 6
 photos in ~1 s, sends them, then closes the session and deletes the photos unless `--keep`.
-The board answers with the face box it found in each photo and the M7 time; the script
-prints them and draws the boxes on the thumbnails.
+The board answers with the face box, the CNN's P(me) and the M7 times for each photo,
+then `RESULT MATCH` or `NO_MATCH` (at least 4 of 6 photos must say "me"). The script prints
+them and draws the boxes on the thumbnails: green = "me", red = "not me".
 
 **Other tools:**
 ```bash
@@ -74,6 +77,13 @@ then reads each slot back and runs the Mac build on exactly the same pixels:
 ```bash
 .venv/bin/python tools/check_board_detector.py a.jpg b.jpg c.jpg d.jpg e.jpg f.jpg   # or a folder of JPEGs
 ```
+**CNN on the board (M10):** the board's scores must equal TFLite's exactly on the same slots:
+```bash
+.venv-ml/bin/python tools/check_board_cnn.py --mix      # 3 of your photos + 3 LFW photos
+```
+After retraining: regenerate the X-CUBE-AI code from the new `ml/out/face_cnn_int8.tflite`
+(DESIGN.md §8.4), rebuild the M7, run this check again.
+
 The vision files are compiled with `#pragma GCC optimize("O2")` at the top, because the
 CubeIDE Debug configuration builds everything at `-O0` (4-6 times slower). Keep the pragma
 when adding files to `Common/vision/`.
@@ -126,8 +136,18 @@ holds the decoder buffers, and SRAM1 stays free for the image slots.
 | **Minimum stack / heap size** | `firmware.ioc` (Project Manager → Linker Settings) | **written into the linker script**: M4 stack must stay **0x2000** there |
 | Clocks, pins, interrupts, priorities | `firmware.ioc` | regenerated from the `.ioc` |
 
+### X-CUBE-AI (M7 only, network "face")
+- If CubeMX asks to **"fix non-optimal clock and peripheral parameters"**, answer **No**:
+  it would push the clocks past what the SMPS supply allows.
+- CubeMX switches the caches on at the start of the M7's `main()` because of X-CUBE-AI;
+  that is fine (`job_mpu_and_caches()` handles it).
+
 ### After regenerating, check
 1. `git diff firmware/CM4/STM32H755ZITX_FLASH.ld` shows no change to the memory regions or `_Min_Stack_Size`.
+   In `firmware/CM7/STM32H755ZITX_FLASH.ld`, `_estack` must still be the end of **DTCMRAM**
+   (the `._user_heap_stack` check is in DTCMRAM).
+   `firmware/CM7/.cproject` must still list `X-CUBE-AI` as a source folder (otherwise the
+   link fails with `undefined reference to ai_face_...`).
 2. Both cores build with 0 errors / 0 warnings.
 3. `take_pic.py --ping` answers PONG, and a `--files host/captures/testset/*.jpg` run gives 6 ACKs.
 
@@ -138,11 +158,13 @@ firmware/                 STM32CubeIDE dual-core project (firmware.ioc = CubeMX 
   Common/Inc/shared.h     shared memory map, HSEM IDs, shared structs (both cores)
   Common/vision/          face detector in portable C (builds on the Mac and the M7)
   CM4/Core/Src/           M4: event loop, serial, parser, session, photo receive, shrink, button
-  CM7/Core/Src/           M7: boot, MPU + caches, job controller (runs the detector; CNN to come)
+  CM7/Core/Src/           M7: boot, MPU + caches, job controller (detector, crop, CNN, vote)
+  CM7/X-CUBE-AI/App/      generated CNN "face" (X-CUBE-AI); Middlewares/ST/AI = its runtime
 host/                     Mac side: take_pic.py, protocol.py, dump_slot.py
 tools/shrink.py           Python copy of the board's shrink (reference + training data)
 tools/cascade_to_c.py     OpenCV face model -> C tables for the detector
 tools/vision_cli/         Mac build of the board's detector; test_detector.py compares it with OpenCV
 tools/check_board_detector.py   board boxes vs Mac boxes on the same slots, M7 time (M8)
+tools/check_board_cnn.py        board CNN scores vs TFLite on the same slots (M10)
 ml/                       CNN training: crops, Keras model, int8 export (runs in .venv-ml)
 ```

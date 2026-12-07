@@ -1,5 +1,5 @@
 ST Edge AI Core v2.2.0-20266 2adc00962
-Created date          : 2026-12-07 09:43:11
+Created date          : 2026-12-07 18:19:23
 Parameters            : generate --target stm32h7 --name face -m ml/out/face_cnn_int8.tflite --compression none --verbosity 1 --workspace /private/tmp/claude-501/-Users-basilvarghese-Documents-ENPM615-course-proj/ca97dd0e-5236-4e96-9c37-85eee1ac55bb/scratchpad/genws --output /private/tmp/claude-501/-Users-basilvarghese-Documents-ENPM615-course-proj/ca97dd0e-5236-4e96-9c37-85eee1ac55bb/scratchpad/gen
 
 Exec/report summary (generate)
@@ -15,7 +15,7 @@ workspace dir      :   /private/tmp/claude-501/-Users-basilvarghese-Documents-EN
 output dir         :   /private/tmp/claude-501/-Users-basilvarghese-Documents-ENPM615-course-proj/ca97dd0e-5236-4e96-9c37-85eee1ac55bb/scratchpad/gen     
 model_fmt          :   ss/sa per channel                                                                                                                  
 model_name         :   face_cnn_int8                                                                                                                      
-model_hash         :   0x0a9a16144b3fb3a4355825dcc101f679                                                                                                 
+model_hash         :   0x0221ef32304c0a0a239f6e7512ef602f                                                                                                 
 params #           :   3,505 items (3.94 KiB)                                                                                                             
 ----------------------------------------------------------------------------------------------------------------------------------------------------------
 input 1/1          :   'serving_default_crop0', int8(1x64x64x1), 4.00 KBytes, QLinear(0.003921569,-128,int8), activations                                 

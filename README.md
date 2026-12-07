@@ -28,7 +28,7 @@ project-specific settings you need to know before changing the CubeMX project.
 | M7 Face detector on the Mac | done: our C detector = OpenCV on 64/64 photos (mean IoU 0.989) |
 | M8 Face detector on the M7 | done: board boxes = Mac boxes on the same pixels; ~99 ms per photo |
 | M9 CNN trained (first model) | done for now: 15.7 KB int8 model; preliminary, only 64 photos of you (DESIGN.md §8.4) |
-| M10 CNN on the M7 | done: X-CUBE-AI, scores = TFLite exactly, 3 ms per photo; RESULT MATCH / NO_MATCH. Second model (280 photos of you): live test MATCH 6/6 |
+| M10 CNN on the M7 | done: X-CUBE-AI, scores = TFLite exactly, 3 ms per photo; RESULT MATCH / NO_MATCH. Third model (617 photos of you, home + classroom): live test MATCH 6/6 in the classroom |
 | M11 LEDs | done: green / red blinking for the result, red steady on error; stays until the next button press |
 | M12 | evaluation |
 
@@ -162,6 +162,9 @@ holds the decoder buffers, and SRAM1 stays free for the image slots.
 ## Repository layout
 ```
 DESIGN.md                 specification (kept in sync with the code)
+docs/CALL_FLOW.md         a session through both cores, function by function; every name links to
+                          its line (VS Code: Cmd+Shift+V, then click). Check links after code
+                          changes: python3 tools/check_doc_links.py [--fix]
 firmware/                 STM32CubeIDE dual-core project (firmware.ioc = CubeMX settings)
   Common/Inc/shared.h     shared memory map, HSEM IDs, shared structs (both cores)
   Common/vision/          face detector in portable C (builds on the Mac and the M7)

@@ -874,7 +874,7 @@ Training images go through the **same chain** as live photos:
 ### 8.2 Data
 | Class | Source | Target count | Now (first model) |
 |-------|--------|--------------|-------------------|
-| `me` (1) | Photos from **`take_pic.py --save-only`** over 10–15 sessions (different days, lighting, angles, glasses). | 300–500 | 280 crops, 3 sittings (6 + 58 on 5 Dec, 216 on 7 Dec), 1 room, glasses on |
+| `me` (1) | Photos from **`take_pic.py --save-only`** over 10–15 sessions (different days, lighting, angles, glasses). | 300–500 | 617 crops, 4 sittings: home 6 + 58 (5 Dec) + 216 (7 Dec), classroom 337 (7 Dec) |
 | `not_me` (0) | LFW (Labeled Faces in the Wild, 13 233 photos of 5 749 people) + classmates (with permission) | 1 000+ | 11 173 LFW crops |
 
 `ml/make_crops.py` makes all crops with the board's code:
@@ -894,8 +894,10 @@ Training images go through the **same chain** as live photos:
 - `ml/data/` (LFW, crops) is git-ignored: the crops of you are personal data.
 
 Augmentation (on each crop, then equalised again because the board equalises every crop):
-±10° rotation, ±3 px shift, 0.9–1.1 scale, horizontal flip, lighting (gamma 0.6–1.6),
-occasional blur and sensor noise.
+±10° rotation, ±3 px shift, 0.9–1.1 scale, horizontal flip, light from one side (a
+brightness ramp of ±20–70 % in a random direction, 70 % of crops), lighting (gamma 0.6–1.6),
+occasional blur and sensor noise. Equalisation cancels overall brightness, so uneven light
+is the lighting change that matters.
 
 ### 8.3 Model (TensorFlow/Keras → int8 TFLite)
 ```
@@ -912,7 +914,8 @@ epochs with early stopping on the validation loss. Each batch has about 1 `me` p
 `not_me` (your crops are repeated, each time augmented differently). Validation = whole
 groups: ~20 % of the LFW persons, and whole sittings of yours (the largest sitting always
 stays in training; the next largest go to validation until they hold ~20 % of your
-photos), so the same moment or the same person is never on both sides. TensorFlow needs Python ≤ 3.12, so training runs in
+photos; `--val-me <sitting>` picks them by name), so the same moment or the same person is
+never on both sides. TensorFlow needs Python ≤ 3.12, so training runs in
 its own environment `.venv-ml` (`ml/requirements.txt`, TensorFlow 2.22).
 
 ### 8.4 Deployment
@@ -974,9 +977,23 @@ light). Threshold q ≥ 102 (P(me) ≥ 0.90).
 FAR 0.15 % per photo, FRR 0 %. Slightly optimistic: the 6-photo session that stayed in
 training was taken 40 minutes before the validation sitting. On the board,
 `check_board_cnn.py --mix` again gives identical scores. **Live test:** you, same setup as
-the failed first test: P(me) 0.96–1.00 on all 6 photos, `RESULT MATCH 6/6`. Still to do:
-sittings without glasses, other light and places, and other people in front of the same
-camera (section 11).
+the failed first test: P(me) 0.96–1.00 on all 6 photos, `RESULT MATCH 6/6`.
+
+**Third model (7 Dec, classroom):** in the classroom (ceiling lights, bright background) the
+second model rejected you: P(me) 0.05–0.88, `NO_MATCH 0/6`. Added one classroom sitting
+(377 photos, 337 with a face found) and the side-light augmentation; validation again the 5
+Dec sitting (`--val-me sit_20261205_0051`). Threshold q ≥ 69 (P(me) ≥ 0.77).
+
+| Validation (int8) | predicted me | predicted not me |
+|-------------------|-------------:|-----------------:|
+| actually me (58, the 5 Dec sitting) | 58 | 0 |
+| actually not me (2 015 LFW crops) | 4 | 2 011 |
+
+FAR 0.20 % per photo, FRR 0 %. Board check: identical scores. **Live test in the
+classroom:** P(me) 1.00 on all 6 photos, `RESULT MATCH 6/6`. The lesson: the model works
+where it has seen you; each new place or light needs a sitting there. Still to do: sittings
+without glasses and in other places, and other people in front of the same camera
+(section 11).
 
 **First model (preliminary):** threshold q ≥ 82 (P(me) ≥ 0.82), chosen on the validation set
 as the threshold with the fewest errors on both classes (middle of the tied range).
@@ -1004,6 +1021,7 @@ Session: **MATCH if ≥ 4 of 6.**
 course proj/
 ├── DESIGN.md
 ├── README.md                          # how to run it + project-specific CubeMX notes
+├── docs/CALL_FLOW.md                  # a session through both cores, function by function (clickable)
 ├── firmware/                          # STM32CubeIDE dual-core project (H755ZI-Q)
 │   ├── Common/
 │   │   ├── Inc/shared.h               # memory map, shared structs, HSEM IDs
@@ -1036,6 +1054,7 @@ course proj/
 │   ├── test_detector.py               # our detector vs OpenCV, IoU per photo (M7)
 │   ├── check_board_detector.py        # board boxes vs Mac boxes on the same slots + M7 time (M8)
 │   ├── check_board_cnn.py             # board boxes + CNN scores = Mac + TFLite, exactly (M10)
+│   ├── check_doc_links.py             # code links in docs/*.md still land on their line (--fix)
 │   └── requirements-ref.txt           # OpenCV 4 reference environment (.venv-cv4)
 ├── host/
 │   ├── take_pic.py                    # FSM-8: webcam capture → JPEG → sender

@@ -48,7 +48,7 @@ def load_index():
     return rows, imgs, labels, groups
 
 
-def split_groups(labels, groups, val_frac, seed):
+def split_groups(labels, groups, val_frac, seed, val_me=None):
     """Validation = whole groups, never part of one.
     not_me: ~val_frac of the LFW persons, at random.
     me: your largest sitting always stays in training; the next largest sittings go to
@@ -62,6 +62,13 @@ def split_groups(labels, groups, val_frac, seed):
     for g, l in zip(groups, labels):
         if l == 1:
             sizes[g] = sizes.get(g, 0) + 1
+    if val_me:                                     # sittings chosen with --val-me
+        missing = [g for g in val_me if g not in sizes]
+        if missing:
+            raise SystemExit(f"--val-me: no sitting {missing}; sittings: {sorted(sizes)}")
+        val.update(val_me)
+        is_val = np.array([g in val for g in groups])
+        return np.where(~is_val)[0], np.where(is_val)[0], sorted(val)
     order = sorted(sizes, key=lambda g: (-sizes[g], g))
     total, n_val = sum(sizes.values()), 0
     for g in order[1:]:
@@ -83,6 +90,11 @@ def augment(img, rng):
     out = cv2.warpAffine(img, m, (SIZE, SIZE), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     if rng.random() < 0.5:
         out = out[:, ::-1]
+    if rng.random() < 0.7:                                       # light from one side
+        t = rng.uniform(0, 2 * np.pi)
+        yy, xx = np.mgrid[0:SIZE, 0:SIZE] / (SIZE - 1) - 0.5
+        ramp = 1.0 + rng.uniform(0.2, 0.7) * (np.cos(t) * xx + np.sin(t) * yy) * 2
+        out = np.clip(out * ramp, 0, 255).astype(np.uint8)
     g = rng.uniform(0.6, 1.6)                                    # lighting (gamma)
     out = (255.0 * (out / 255.0) ** g).astype(np.uint8)
     if rng.random() < 0.3:                                       # focus / motion softness
@@ -147,11 +159,13 @@ def main():
     ap.add_argument("--me-ratio", type=float, default=1 / 3, help="'me' samples per 'not me' sample")
     ap.add_argument("--val-frac", type=float, default=0.2)
     ap.add_argument("--seed", type=int, default=615)
+    ap.add_argument("--val-me", nargs="*", default=None,
+                    help="your sittings to hold out for validation (default: chosen by size)")
     args = ap.parse_args()
 
     keras.utils.set_random_seed(args.seed)
     rows, imgs, labels, groups = load_index()
-    tr, va, val_groups = split_groups(labels, groups, args.val_frac, args.seed)
+    tr, va, val_groups = split_groups(labels, groups, args.val_frac, args.seed, args.val_me)
     print(f"train: {int(labels[tr].sum())} me / {int((labels[tr] == 0).sum())} not me;  "
           f"val: {int(labels[va].sum())} me / {int((labels[va] == 0).sum())} not me")
     print("val sessions of 'me':", [g for g in val_groups if not g.startswith("lfw_")])

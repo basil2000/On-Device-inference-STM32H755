@@ -77,6 +77,14 @@ void vj_resize(const uint8_t *src, int sw, int sh, uint8_t *dst, int dw, int dh)
    For 160x120 x 255^2 the squares fit in uint32_t. */
 void vj_integral(const uint8_t *img, int w, int h, int stride, uint32_t *sum, uint32_t *sqsum);
 
+/* CNN input (DESIGN.md 7.7 CROP + NORMALIZE): the square around `box` grown by
+   margin_pct % of its side on every side, bilinear-resized to n x n, then
+   equalised. Integer maths only, so the Mac and the M7 give the same bytes. */
+#define VJ_CROP_SIZE    64
+#define VJ_CROP_MARGIN  15
+void vj_crop(const uint8_t *src, int w, int h, const vj_box_t *box, int margin_pct,
+             uint8_t *dst, int n);
+
 /* Find faces in a w x h grayscale image (call vj_equalize first, as the
    reference does). Writes up to max_out grouped boxes, returns their count. */
 int vj_detect(const vj_cascade_t *c, const uint8_t *img, int w, int h,

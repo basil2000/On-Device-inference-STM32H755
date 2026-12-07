@@ -2,13 +2,17 @@
  * vision_cli.c - run the board's face detector (firmware/Common/vision) on the
  * Mac, on a grayscale PGM image (normally a 160x120 slot from tools/shrink.py).
  *
- * Usage: vision_cli image.pgm [scale_factor min_neighbors min_size]
+ * Usage: vision_cli image.pgm [scale_factor min_neighbors min_size] [--crop out.pgm]
  * Output (one line each):
  *   STATS <scales> <windows> <raw_hits> <microseconds>
  *   FACE <x> <y> <w> <h>        (zero or more, grouped)
+ * --crop: also write the CNN input for the largest face (64x64, as the M7 makes
+ *   it: vj_crop on the equalised image) as a PGM; nothing is written if there is
+ *   no face.
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include "vision.h"
 
@@ -30,7 +34,9 @@ static int read_pgm(const char *path, int *w, int *h)
 
 int main(int argc, char **argv)
 {
-  if (argc < 2) { fprintf(stderr, "usage: %s image.pgm [scale min_neighbors min_size]\n", argv[0]); return 2; }
+  const char *crop_path = NULL;
+  if (argc >= 3 && strcmp(argv[argc - 2], "--crop") == 0) { crop_path = argv[argc - 1]; argc -= 2; }
+  if (argc < 2) { fprintf(stderr, "usage: %s image.pgm [scale min_neighbors min_size] [--crop out.pgm]\n", argv[0]); return 2; }
   vj_params_t p = { 1.1f, 3, 24, 0 };
   if (argc > 2) p.scale_factor  = (float)atof(argv[2]);
   if (argc > 3) p.min_neighbors = atoi(argv[3]);
@@ -50,5 +56,18 @@ int main(int argc, char **argv)
 
   printf("STATS %d %d %d %ld\n", st.scales, st.windows, st.raw_hits, us);
   for (int i = 0; i < n; i++) printf("FACE %d %d %d %d\n", boxes[i].x, boxes[i].y, boxes[i].w, boxes[i].h);
+
+  if (crop_path && n > 0)
+  {
+    int best = 0;                                     /* largest face, as on the M7 */
+    for (int i = 1; i < n; i++) if (boxes[i].w * boxes[i].h > boxes[best].w * boxes[best].h) best = i;
+    static uint8_t crop[VJ_CROP_SIZE * VJ_CROP_SIZE];
+    vj_crop(img, w, h, &boxes[best], VJ_CROP_MARGIN, crop, VJ_CROP_SIZE);
+    FILE *f = fopen(crop_path, "wb");
+    if (!f) { fprintf(stderr, "cannot write %s\n", crop_path); return 1; }
+    fprintf(f, "P5 %d %d 255\n", VJ_CROP_SIZE, VJ_CROP_SIZE);
+    fwrite(crop, 1, sizeof(crop), f);
+    fclose(f);
+  }
   return 0;
 }

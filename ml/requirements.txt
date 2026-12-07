@@ -1,0 +1,7 @@
+# Training environment (TensorFlow needs Python <= 3.12; the main .venv is 3.15):
+#   uv venv --python 3.12 .venv-ml && VIRTUAL_ENV=.venv-ml uv pip install -r ml/requirements.txt
+keras==3.16.0
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+pyarrow==26.0.1
+tensorflow==2.22.0

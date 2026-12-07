@@ -39,3 +39,12 @@ firmware/.osx.project
 
 # Mac build of the vision code
 tools/vision_cli/vision_cli
+
+# Training environment (TensorFlow) and data: LFW download + face crops (personal data)
+.venv-ml/
+ml/data/
+# Training outputs that hold face crops or can be re-made by train.py; the int8 model
+# (face_cnn_int8.tflite) and model_info.json are kept in the repo for X-CUBE-AI.
+ml/out/golden.npz
+ml/out/split.json
+ml/out/face_cnn.keras

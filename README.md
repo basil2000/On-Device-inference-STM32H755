@@ -26,7 +26,8 @@ project-specific settings you need to know before changing the CubeMX project.
 | M6 Full 6-photo session to the M7 | done: M7 checksums each slot; matches the Mac's CRC of a DUMP |
 | M7 Face detector on the Mac | done: our C detector = OpenCV on 64/64 photos (mean IoU 0.989) |
 | M8 Face detector on the M7 | done: board boxes = Mac boxes on the same pixels; ~99 ms per photo |
-| M9-M12 | CNN training, CNN on the M7, integration, evaluation |
+| M9 CNN trained (first model) | done for now: 15.7 KB int8 model; preliminary, only 64 photos of you (DESIGN.md §8.4) |
+| M10-M12 | CNN on the M7 (X-CUBE-AI), integration, evaluation |
 
 ## Quick start
 
@@ -77,6 +78,17 @@ The vision files are compiled with `#pragma GCC optimize("O2")` at the top, beca
 CubeIDE Debug configuration builds everything at `-O0` (4-6 times slower). Keep the pragma
 when adding files to `Common/vision/`.
 Photos (`host/captures/`) are personal data and are **git-ignored**.
+
+**Training the CNN (M9):** TensorFlow needs Python 3.12, so it has its own environment:
+```bash
+uv venv --python 3.12 .venv-ml && VIRTUAL_ENV=.venv-ml uv pip install -r ml/requirements.txt
+mkdir -p ml/data/lfw_raw && curl -L -o ml/data/lfw_raw/lfw.parquet \
+  https://huggingface.co/datasets/bitmind/lfw/resolve/main/data/train-00000-of-00001.parquet
+.venv/bin/python host/take_pic.py --save-only     # photos of you: SPACE = photo, q = quit
+.venv-ml/bin/python ml/make_crops.py              # 64x64 crops, made by the board's C code
+.venv-ml/bin/python ml/train.py                   # -> ml/out/face_cnn.keras
+.venv-ml/bin/python ml/export_tflite.py           # -> ml/out/face_cnn_int8.tflite + threshold
+```
 
 ## Project-specific settings (read before regenerating with CubeMX)
 
@@ -132,4 +144,5 @@ tools/shrink.py           Python copy of the board's shrink (reference + trainin
 tools/cascade_to_c.py     OpenCV face model -> C tables for the detector
 tools/vision_cli/         Mac build of the board's detector; test_detector.py compares it with OpenCV
 tools/check_board_detector.py   board boxes vs Mac boxes on the same slots, M7 time (M8)
+ml/                       CNN training: crops, Keras model, int8 export (runs in .venv-ml)
 ```

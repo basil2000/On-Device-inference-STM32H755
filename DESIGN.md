@@ -670,8 +670,8 @@ stateDiagram-v2
 | INTEGRAL | `ii` and `ii_sq` in one pass, so any rectangle sum takes 4 reads | < 1 ms |
 | DETECT | Viola-Jones sliding window (below) | **measured ~99 ms** (M8, see below) |
 | GROUP | Merge overlapping hits, keep the biggest group (≥ 3 hits) | < 1 ms |
-| CROP | Expand box 15 %, bilinear resize to 64×64 | < 1 ms |
-| NORMALIZE | Equalise crop, u8 → int8 (`x − 128`) | < 1 ms |
+| CROP | Square around the box, grown by 15 % of its side on every side, bilinear resize to 64×64 (integer maths; pixels outside the image repeat the edge). `Common/vision/crop.c`, also used on the Mac to make the training crops | < 1 ms |
+| NORMALIZE | Equalise crop (inside `vj_crop`), u8 → int8 (`x − 128`) | < 1 ms |
 | CLASSIFY | X-CUBE-AI `ai_network_run()` | ~2–10 ms (**measure**) |
 
 **Viola-Jones cascade evaluation** (`firmware/Common/vision/haar_detect.c`, implemented the
@@ -848,29 +848,71 @@ Training images go through the **same chain** as live photos:
    that runs on the M7.
 
 ### 8.2 Data
-| Class | Source | Target count |
-|-------|--------|--------------|
-| `me` (1) | Photos from **`take_pic.py`** over 10–15 sessions (different days, lighting, angles, glasses). | 300–500 |
-| `not_me` (0) | Public face dataset (e.g. LFW) + classmates (with permission) | 1 000+ |
+| Class | Source | Target count | Now (first model) |
+|-------|--------|--------------|-------------------|
+| `me` (1) | Photos from **`take_pic.py --save-only`** over 10–15 sessions (different days, lighting, angles, glasses). | 300–500 | 64 crops, 2 sessions, 1 room |
+| `not_me` (0) | LFW (Labeled Faces in the Wild, 13 233 photos of 5 749 people) + classmates (with permission) | 1 000+ | 11 173 LFW crops |
 
-Augmentation: brightness/contrast, ±10° rotation, small shifts, horizontal flip.
+`ml/make_crops.py` makes all crops with the board's code:
+- **me:** JPEG → `tools/shrink.py` → 160×120 → `vision_cli --crop` (equalise, detect, crop the
+  largest face). Session = folder `session_*`, or the minute in the file name.
+- **not_me:** the official LFW download sites no longer work (university site down, figshare
+  answers 403), so LFW comes from the Hugging Face copy `bitmind/lfw` (one 188 MB parquet
+  file in `ml/data/lfw_raw/`). Each photo is turned grey, shrunk (area average, like the M4)
+  so the face is 30–40 px wide like yours in a slot (LFW faces are ~113 px in 250×250), and
+  placed in a 160×120 frame whose rest repeats the photo's edge pixels (mirroring would add
+  half-faces the detector picks up). Then the same `vision_cli --crop`. 2 060 photos give
+  no face at that size and are skipped.
+- `ml/data/` (LFW, crops) is git-ignored: the crops of you are personal data.
+
+Augmentation (on each crop, then equalised again because the board equalises every crop):
+±10° rotation, ±3 px shift, 0.9–1.1 scale, horizontal flip, lighting (gamma 0.6–1.6),
+occasional blur and sensor noise.
 
 ### 8.3 Model (TensorFlow/Keras → int8 TFLite)
 ```
-Input 64x64x1
-Conv 3x3, 8,  stride 2 → ReLU        32x32x8
-DWConv 3x3 + Conv 1x1, 16, stride 2  16x16x16
+Input 64x64x1 (pixel / 255)
+Conv 3x3, 8,  stride 2 → BN → ReLU   32x32x8
+DWConv 3x3 + Conv 1x1, 16, stride 2  16x16x16    (each followed by BN + ReLU)
 DWConv 3x3 + Conv 1x1, 32, stride 2   8x8x32
 DWConv 3x3 + Conv 1x1, 64, stride 2   4x4x64
-GlobalAvgPool → Dense 1 → Sigmoid
+GlobalAvgPool → Dropout 0.2 → Dense 1 → Sigmoid = P(me)
 ```
-About 10–20 k parameters, full-integer int8 quantization.
+**4 033 parameters** (smaller than the 10–20 k first estimated; BN is folded into the
+convolutions at export). Training (`ml/train.py`): Adam 1e-3, binary cross-entropy, up to 30
+epochs with early stopping on the validation loss. Each batch has about 1 `me` per 3
+`not_me` (your crops are repeated, each time augmented differently). Validation = whole
+groups: ~20 % of the LFW persons and the smallest of your sessions, so the same moment or
+the same person is never on both sides. TensorFlow needs Python ≤ 3.12, so training runs in
+its own environment `.venv-ml` (`ml/requirements.txt`, TensorFlow 2.22).
 
 ### 8.4 Deployment
+- `ml/export_tflite.py`: full-integer quantisation (int8 weights, activations, input and
+  output) with 600 training crops as calibration data. **`ml/out/face_cnn_int8.tflite`,
+  15.7 KB**, ops CONV_2D, DEPTHWISE_CONV_2D, MEAN, FULLY_CONNECTED, LOGISTIC.
+  - Input: scale 1/255, zero point −128, so the M7 feeds **`pixel − 128`**.
+  - Output: scale 1/256, zero point −128: P(me) = (q + 128) / 256.
+  - int8 vs float model on the validation crops: mean score difference 0.001, max 0.10.
 - Import the `.tflite` into **X-CUBE-AI** in STM32CubeIDE for the **CM7 project only**.
+  Retraining with more photos only changes this file (and the threshold in
+  `ml/out/model_info.json`) as long as the layers stay the same.
 - **Golden tests:** (1) a JPEG + the expected 160×120 output from `shrink.py`, compared using
-  the board's `DUMP` command; (2) a 160×120 image + expected box and score, checked by the
-  M7 SELF_TEST.
+  the board's `DUMP` command; (2) validation crops + the int8 output they must give
+  (`ml/out/golden.npz`, git-ignored because it holds face crops), checked by the M7 SELF_TEST.
+
+**First model (preliminary):** threshold q ≥ 82 (P(me) ≥ 0.82), chosen on the validation set
+as the threshold with the fewest errors on both classes (middle of the tied range).
+
+| Validation (int8) | predicted me | predicted not me |
+|-------------------|-------------:|-----------------:|
+| actually me (6, 1 session) | 6 | 0 |
+| actually not me (2 015 LFW crops) | 0 | 2 015 |
+
+This only shows the pipeline works. All photos of you come from one room and one sitting, and
+only 6 are in validation; and every `me` crop comes from the MacBook camera while every
+`not_me` crop comes from press photos, so the model may partly learn "MacBook camera" instead
+of "this person". It is used to integrate the CNN on the M7 (M10, M11); it is retrained when
+more sessions of you exist, and tested with other people in front of the same camera (section 11).
 
 ### 8.5 Decision rule
 Per photo: `yes` if a face is found **and** score ≥ threshold (tuned on validation data).
@@ -890,6 +932,7 @@ course proj/
 │   │   └── vision/                    # portable C99 (also builds on the Mac)
 │   │       ├── vision.h               # API + cascade table types (VJ_STRIDE)
 │   │       ├── equalize.c  integral.c  haar_detect.c  resize.c
+│   │       ├── crop.c                 # CROP + NORMALIZE: 64x64 CNN input (M7 and Mac)
 │   │       └── cascade_frontalface.c  # generated by tools/cascade_to_c.py
 │   ├── CM4/STM32H755ZITX_FLASH.ld     # M4 RAM = SRAM2 only, .sram3 = codec output (5.1)
 │   ├── CM4/Core/Src/
@@ -921,11 +964,13 @@ course proj/
 │   ├── requirements.txt               # opencv-python, numpy, pyserial
 │   └── captures/                      # session_<time>/ photos (deleted after a session unless
 │                                      #   --keep), testset/, slot PNGs; all git-ignored
-└── ml/
-    ├── make_crops.py                  # shrink.py + vision_cli over all frames
-    ├── train.py
-    ├── export_tflite.py               # int8 quantization + golden vectors
-    └── data/{me,not_me}/
+└── ml/                                # runs in .venv-ml (Python 3.12 + TensorFlow)
+    ├── requirements.txt
+    ├── make_crops.py                  # your photos + LFW -> 64x64 crops with the board's code
+    ├── train.py                       # Keras model, grouped split, augmentation
+    ├── export_tflite.py               # int8 quantization, threshold, golden vectors
+    ├── out/                           # face_cnn_int8.tflite + model_info.json (in git)
+    └── data/                          # lfw_raw/, crops/{me,not_me}/ + index.csv (git-ignored)
 ```
 
 ---
@@ -942,7 +987,7 @@ course proj/
 | M6 | Full 6-photo session | `take_pic.py` burst of 6 → 6 slots filled → M7 checksums each slot → 6 `SUM` lines that equal the CRC-32 of a `DUMP` of each slot (SUM was replaced by FACE / TIME in M8) |
 | M7 | Vision lib on Mac | `vision_cli` boxes match OpenCV `detectMultiScale` (IoU ≥ 0.7) on 50 images |
 | M8 | Detector on M7 | Board boxes = Mac boxes (±1 px) (`tools/check_board_detector.py`). DETECT time measured. |
-| M9 | Classifier trained | ≥ 95 % validation accuracy, confusion matrix recorded |
+| M9 | Classifier trained | ≥ 95 % validation accuracy, confusion matrix recorded (first model: 8.4; to be retrained with more sessions) |
 | M10 | Classifier on M7 | X-CUBE-AI golden test passes. CLASSIFY time measured. |
 | M11 | Integration | Green blink for the user, red for others / no face |
 | M12 | Evaluation | Section 11 table completed for the report |

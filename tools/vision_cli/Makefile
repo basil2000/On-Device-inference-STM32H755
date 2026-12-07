@@ -4,7 +4,7 @@ VISION := ../../firmware/Common/vision
 CC     ?= cc
 CFLAGS := -std=c99 -O2 -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -I$(VISION)
 SRC    := vision_cli.c $(VISION)/equalize.c $(VISION)/integral.c $(VISION)/resize.c \
-          $(VISION)/haar_detect.c $(VISION)/cascade_frontalface.c
+          $(VISION)/haar_detect.c $(VISION)/crop.c $(VISION)/cascade_frontalface.c
 
 vision_cli: $(SRC) $(VISION)/vision.h
 	$(CC) $(CFLAGS) -o $@ $(SRC) -lm

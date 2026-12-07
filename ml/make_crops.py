@@ -61,14 +61,33 @@ def crop_160x120(slot):
         return cv2.imread(dst, cv2.IMREAD_GRAYSCALE), max(boxes, key=lambda b: b[2] * b[3])
 
 
-def me_group(path):
-    """Session of a photo: its folder if it is a session_* folder, else the
-    capture minute from the file name (YYYYMMDD_HHMMSS_n.jpg)."""
-    folder = os.path.basename(os.path.dirname(path))
-    if folder.startswith("session_"):
-        return folder
-    name = os.path.basename(path)
-    return "shot_" + name[:13] if name[:8].isdigit() else "misc"
+SITTING_GAP_S = 180    # photos more than 3 minutes apart belong to different sittings
+
+
+def me_groups(paths):
+    """Sitting of each photo: its folder if it is a session_* folder; otherwise
+    photos (named YYYYMMDD_HHMMSS_n.jpg) are sorted by time and a new sitting
+    starts after a gap of more than SITTING_GAP_S. Named sit_<first photo time>."""
+    import datetime
+    groups, stamped = {}, []
+    for p in paths:
+        folder = os.path.basename(os.path.dirname(p))
+        name = os.path.basename(p)
+        if folder.startswith("session_"):
+            groups[p] = folder
+        else:
+            try:
+                stamped.append((datetime.datetime.strptime(name[:15], "%Y%m%d_%H%M%S"), p))
+            except ValueError:
+                groups[p] = "misc"
+    stamped.sort()
+    current, last = None, None
+    for t, p in stamped:
+        if last is None or (t - last).total_seconds() > SITTING_GAP_S:
+            current = "sit_" + t.strftime("%Y%m%d_%H%M")
+        groups[p] = current
+        last = t
+    return groups
 
 
 def lfw_frame(jpeg_bytes, rng):
@@ -93,11 +112,19 @@ def main():
                     help="folders (searched recursively) or JPEG files of you")
     ap.add_argument("--lfw-max", type=int, default=0, help="use at most this many LFW photos (0 = all)")
     ap.add_argument("--seed", type=int, default=615)
+    ap.add_argument("--keep-lfw", action="store_true",
+                    help="only redo your crops; keep the LFW crops of the last run (saves ~4 min)")
     args = ap.parse_args()
     if not os.path.exists(CLI):
         sys.exit("Build the Mac detector first: make -C tools/vision_cli")
 
-    for sub in ("me", "not_me"):
+    old_lfw_rows = []
+    if args.keep_lfw:
+        with open(os.path.join(OUT, "index.csv")) as f:
+            old_lfw_rows = [tuple(r) for r in list(csv.reader(f))[1:] if r[1] == "0"]
+        if not old_lfw_rows:
+            sys.exit("--keep-lfw: no LFW crops from an earlier run")
+    for sub in ("me",) if args.keep_lfw else ("me", "not_me"):
         os.makedirs(os.path.join(OUT, sub), exist_ok=True)
         for old in glob.glob(os.path.join(OUT, sub, "*.png")):
             os.remove(old)
@@ -107,6 +134,7 @@ def main():
     me_paths = []
     for a in args.me:
         me_paths += sorted(glob.glob(os.path.join(a, "**", "*.jpg"), recursive=True)) if os.path.isdir(a) else [a]
+    sitting = me_groups(me_paths)
 
     def do_me(i_path):
         i, path = i_path
@@ -120,12 +148,20 @@ def main():
                 continue
             out = os.path.join(OUT, "me", f"me_{i:05d}.png")
             cv2.imwrite(out, crop)
-            rows.append((os.path.relpath(out, OUT), 1, me_group(path), os.path.basename(path), *box))
+            rows.append((os.path.relpath(out, OUT), 1, sitting[path], os.path.basename(path), *box))
 
     # ---- not me (LFW) ----
-    if not os.path.exists(LFW):
+    if args.keep_lfw:
+        rows += old_lfw_rows
+    elif not os.path.exists(LFW):
         sys.exit(f"LFW not found at {LFW}. Download it (188 MB) with:\n  mkdir -p ml/data/lfw_raw && curl -L -o {os.path.relpath(LFW, ROOT)} "
                  "https://huggingface.co/datasets/bitmind/lfw/resolve/main/data/train-00000-of-00001.parquet")
+    if not args.keep_lfw:
+        add_lfw(args, rows, missed)
+    write_index(rows, me_paths, missed, len(old_lfw_rows) if args.keep_lfw else None)
+
+
+def add_lfw(args, rows, missed):
     import pyarrow.parquet as pq
     table = pq.read_table(LFW)
     names = table.column("filename").to_pylist()
@@ -151,16 +187,26 @@ def main():
             rows.append((os.path.relpath(out, OUT), 0, "lfw_" + person, names[i], *box))
             if (n + 1) % 2000 == 0:
                 print(f"  LFW {n + 1}/{len(order)}")
+    missed["lfw_total"] = len(order)
 
+
+def write_index(rows, me_paths, missed, kept_lfw):
     with open(os.path.join(OUT, "index.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["path", "label", "group", "source", "x", "y", "w", "h"])
         w.writerows(rows)
 
-    n_me = sum(r[1] for r in rows)
-    groups_me = len({r[2] for r in rows if r[1] == 1})
-    print(f"me:     {n_me} crops from {len(me_paths)} photos ({missed['me']} without a face), {groups_me} session(s)")
-    print(f"not_me: {len(rows) - n_me} crops from {len(order)} LFW photos ({missed['not_me']} without a face)")
+    me_rows = [r for r in rows if int(r[1]) == 1]
+    sizes = {}
+    for r in me_rows:
+        sizes[r[2]] = sizes.get(r[2], 0) + 1
+    print(f"me:     {len(me_rows)} crops from {len(me_paths)} photos ({missed['me']} without a face), "
+          f"{len(sizes)} sitting(s): " + ", ".join(f"{g} ({n})" for g, n in sorted(sizes.items())))
+    if kept_lfw is not None:
+        print(f"not_me: {kept_lfw} LFW crops kept from the last run")
+    else:
+        print(f"not_me: {len(rows) - len(me_rows)} crops from {missed['lfw_total']} LFW photos "
+              f"({missed['not_me']} without a face)")
     print(f"-> {OUT}")
 
 

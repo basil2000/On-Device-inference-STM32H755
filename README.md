@@ -28,7 +28,7 @@ project-specific settings you need to know before changing the CubeMX project.
 | M7 Face detector on the Mac | done: our C detector = OpenCV on 64/64 photos (mean IoU 0.989) |
 | M8 Face detector on the M7 | done: board boxes = Mac boxes on the same pixels; ~99 ms per photo |
 | M9 CNN trained (first model) | done for now: 15.7 KB int8 model; preliminary, only 64 photos of you (DESIGN.md §8.4) |
-| M10 CNN on the M7 | done: X-CUBE-AI, scores = TFLite exactly, 3 ms per photo; RESULT MATCH / NO_MATCH (the first model still rejects you in new conditions: needs more photos) |
+| M10 CNN on the M7 | done: X-CUBE-AI, scores = TFLite exactly, 3 ms per photo; RESULT MATCH / NO_MATCH. Second model (280 photos of you): live test MATCH 6/6 |
 | M11-M12 | LEDs (green / red), evaluation |
 
 ## Quick start
@@ -82,7 +82,8 @@ then reads each slot back and runs the Mac build on exactly the same pixels:
 .venv-ml/bin/python tools/check_board_cnn.py --mix      # 3 of your photos + 3 LFW photos
 ```
 After retraining: regenerate the X-CUBE-AI code from the new `ml/out/face_cnn_int8.tflite`
-(DESIGN.md §8.4), rebuild the M7, run this check again.
+with the pack's `stedgeai generate` command (DESIGN.md §8.4, no CubeMX needed), copy the
+`face*` files into `firmware/CM7/X-CUBE-AI/App`, rebuild the M7, run this check again.
 
 The vision files are compiled with `#pragma GCC optimize("O2")` at the top, because the
 CubeIDE Debug configuration builds everything at `-O0` (4-6 times slower). Keep the pragma

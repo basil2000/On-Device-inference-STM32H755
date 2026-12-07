@@ -49,18 +49,26 @@ def load_index():
 
 
 def split_groups(labels, groups, val_frac, seed):
-    """Validation = ~val_frac of the groups of each class (at least 1 group of 'me')."""
+    """Validation = whole groups, never part of one.
+    not_me: ~val_frac of the LFW persons, at random.
+    me: your largest sitting always stays in training; the next largest sittings go to
+    validation until they hold ~val_frac of your photos (at least one sitting)."""
     rng = random.Random(seed)
     val = set()
-    for cls in (0, 1):
-        gs = sorted({g for g, l in zip(groups, labels) if l == cls})
-        rng.shuffle(gs)
-        if cls == 1:
-            # smallest sessions first, so most of your photos stay in training
-            sizes = {g: sum(1 for x, l in zip(groups, labels) if x == g) for g in gs}
-            gs.sort(key=lambda g: sizes[g])
-        k = max(1, int(round(len(gs) * val_frac))) if len(gs) > 1 else 0
-        val.update(gs[:k])
+    gs = sorted({g for g, l in zip(groups, labels) if l == 0})
+    rng.shuffle(gs)
+    val.update(gs[:max(1, int(round(len(gs) * val_frac)))])
+    sizes = {}
+    for g, l in zip(groups, labels):
+        if l == 1:
+            sizes[g] = sizes.get(g, 0) + 1
+    order = sorted(sizes, key=lambda g: (-sizes[g], g))
+    total, n_val = sum(sizes.values()), 0
+    for g in order[1:]:
+        if n_val >= val_frac * total:
+            break
+        val.add(g)
+        n_val += sizes[g]
     is_val = np.array([g in val for g in groups])
     return np.where(~is_val)[0], np.where(is_val)[0], sorted(val)
 

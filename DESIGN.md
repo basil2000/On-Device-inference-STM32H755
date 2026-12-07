@@ -863,12 +863,16 @@ Training images go through the **same chain** as live photos:
 ### 8.2 Data
 | Class | Source | Target count | Now (first model) |
 |-------|--------|--------------|-------------------|
-| `me` (1) | Photos from **`take_pic.py --save-only`** over 10–15 sessions (different days, lighting, angles, glasses). | 300–500 | 64 crops, 2 sessions, 1 room |
+| `me` (1) | Photos from **`take_pic.py --save-only`** over 10–15 sessions (different days, lighting, angles, glasses). | 300–500 | 280 crops, 3 sittings (6 + 58 on 5 Dec, 216 on 7 Dec), 1 room, glasses on |
 | `not_me` (0) | LFW (Labeled Faces in the Wild, 13 233 photos of 5 749 people) + classmates (with permission) | 1 000+ | 11 173 LFW crops |
 
 `ml/make_crops.py` makes all crops with the board's code:
 - **me:** JPEG → `tools/shrink.py` → 160×120 → `vision_cli --crop` (equalise, detect, crop the
-  largest face). Session = folder `session_*`, or the minute in the file name.
+  largest face). Sitting = the folder for `session_*` folders; otherwise photos are sorted
+  by the time in their file name and a new sitting starts after a gap of more than 3
+  minutes. (Grouping by the clock minute, as at first, split one 2-minute sitting in two,
+  which could put near-identical photos on both sides of the split.) `--keep-lfw` redoes
+  only your crops.
 - **not_me:** the official LFW download sites no longer work (university site down, figshare
   answers 403), so LFW comes from the Hugging Face copy `bitmind/lfw` (one 188 MB parquet
   file in `ml/data/lfw_raw/`). Each photo is turned grey, shrunk (area average, like the M4)
@@ -895,8 +899,9 @@ GlobalAvgPool → Dropout 0.2 → Dense 1 → Sigmoid = P(me)
 convolutions at export). Training (`ml/train.py`): Adam 1e-3, binary cross-entropy, up to 30
 epochs with early stopping on the validation loss. Each batch has about 1 `me` per 3
 `not_me` (your crops are repeated, each time augmented differently). Validation = whole
-groups: ~20 % of the LFW persons and the smallest of your sessions, so the same moment or
-the same person is never on both sides. TensorFlow needs Python ≤ 3.12, so training runs in
+groups: ~20 % of the LFW persons, and whole sittings of yours (the largest sitting always
+stays in training; the next largest go to validation until they hold ~20 % of your
+photos), so the same moment or the same person is never on both sides. TensorFlow needs Python ≤ 3.12, so training runs in
 its own environment `.venv-ml` (`ml/requirements.txt`, TensorFlow 2.22).
 
 ### 8.4 Deployment
@@ -922,9 +927,16 @@ its own environment `.venv-ml` (`ml/requirements.txt`, TensorFlow 2.22).
     clocks beyond what the direct-SMPS supply allows (4.1).
 - **Retraining** with more photos changes only the `.tflite` and the threshold
   (`face_model.h`) as long as the layers stay the same: re-run `make_crops.py`,
-  `train.py`, `export_tflite.py`, then regenerate `CM7/X-CUBE-AI/App` from the new
-  `.tflite` (CubeMX, or the pack's `stedgeai generate` command line), rebuild, and re-run
-  `tools/check_board_cnn.py`.
+  `train.py`, `export_tflite.py`, then regenerate the network code from the new `.tflite`
+  without CubeMX, with the pack's command line (the same command CubeMX runs):
+  ```
+  ~/STM32Cube/Repository/Packs/STMicroelectronics/X-CUBE-AI/10.2.1/Utilities/macarm/stedgeai \
+      generate --target stm32h7 --name face -m ml/out/face_cnn_int8.tflite \
+      --compression none --output <tmp dir>
+  ```
+  copy its `face*.c/h` and `face_generate_report.txt` into `CM7/X-CUBE-AI/App`, rebuild the
+  M7, and re-run `tools/check_board_cnn.py`. Only the weights, the per-layer scaling tables
+  and the model signature change.
 - **Golden tests:** (1) a JPEG + the expected 160×120 output from `shrink.py`, compared using
   the board's `DUMP` command; (2) validation crops + the int8 output they must give
   (`ml/out/golden.npz`, git-ignored because it holds face crops); (3) on the board,
@@ -938,6 +950,22 @@ photos): boxes and int8 scores of all 6 identical to the Mac's (yours 127, LFW �
 px instead of 34–38) and in different light: P(me) 0.07–0.44 on all 6 photos, below the
 threshold, so `NO_MATCH 0/6` (LFW strangers score 0.00). As expected from section 8.4's
 warning, the model knows you only from one sitting; it needs photos from more sessions.
+
+**Second model (7 Dec):** trained with 216 new photos from one sitting (head turns, closer
+and further), validated on the whole 5 Dec sitting it never saw (a different day and
+light). Threshold q ≥ 102 (P(me) ≥ 0.90).
+
+| Validation (int8) | predicted me | predicted not me |
+|-------------------|-------------:|-----------------:|
+| actually me (58, the 5 Dec sitting) | 58 | 0 |
+| actually not me (2 015 LFW crops) | 3 | 2 012 |
+
+FAR 0.15 % per photo, FRR 0 %. Slightly optimistic: the 6-photo session that stayed in
+training was taken 40 minutes before the validation sitting. On the board,
+`check_board_cnn.py --mix` again gives identical scores. **Live test:** you, same setup as
+the failed first test: P(me) 0.96–1.00 on all 6 photos, `RESULT MATCH 6/6`. Still to do:
+sittings without glasses, other light and places, and other people in front of the same
+camera (section 11).
 
 **First model (preliminary):** threshold q ≥ 82 (P(me) ≥ 0.82), chosen on the validation set
 as the threshold with the fewest errors on both classes (middle of the tied range).

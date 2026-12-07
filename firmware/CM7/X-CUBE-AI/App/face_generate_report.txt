@@ -1,30 +1,30 @@
 ST Edge AI Core v2.2.0-20266 2adc00962
-Created date          : 2026-12-07 08:31:28
-Parameters            : generate --target stm32h7 --name face -m /Users/basilvarghese/Documents/ENPM615/course proj/ml/out/face_cnn_int8.tflite --compression none --verbosity 1 --workspace /var/folders/0k/mjdbk2f56wd938744nf8x1rr0000gn/T/mxAI_workspace13553899476558314601065337186771601 --output /Users/basilvarghese/.stm32cubemx/face_output
+Created date          : 2026-12-07 09:43:11
+Parameters            : generate --target stm32h7 --name face -m ml/out/face_cnn_int8.tflite --compression none --verbosity 1 --workspace /private/tmp/claude-501/-Users-basilvarghese-Documents-ENPM615-course-proj/ca97dd0e-5236-4e96-9c37-85eee1ac55bb/scratchpad/genws --output /private/tmp/claude-501/-Users-basilvarghese-Documents-ENPM615-course-proj/ca97dd0e-5236-4e96-9c37-85eee1ac55bb/scratchpad/gen
 
 Exec/report summary (generate)
-----------------------------------------------------------------------------------------------------------------------------
-model file         :   /Users/basilvarghese/Documents/ENPM615/course proj/ml/out/face_cnn_int8.tflite                       
-type               :   tflite                                                                                               
-c_name             :   face                                                                                                 
-compression        :   none                                                                                                 
-options            :   allocate-inputs, allocate-outputs                                                                    
-optimization       :   balanced                                                                                             
-target/series      :   stm32h7                                                                                              
-workspace dir      :   /var/folders/0k/mjdbk2f56wd938744nf8x1rr0000gn/T/mxAI_workspace13553899476558314601065337186771601   
-output dir         :   /Users/basilvarghese/.stm32cubemx/face_output                                                        
-model_fmt          :   ss/sa per channel                                                                                    
-model_name         :   face_cnn_int8                                                                                        
-model_hash         :   0x3331e5592df0413e8b7f41e7bcaba66a                                                                   
-params #           :   3,505 items (3.94 KiB)                                                                               
-----------------------------------------------------------------------------------------------------------------------------
-input 1/1          :   'serving_default_crop0', int8(1x64x64x1), 4.00 KBytes, QLinear(0.003921569,-128,int8), activations   
-output 1/1         :   'nl_9', int8(1x1), 1 Bytes, QLinear(0.003906250,-128,int8), activations                              
-macc               :   205,554                                                                                              
-weights (ro)       :   4,036 B (3.94 KiB) (1 segment) / -9,984(-71.2%) vs float model                                       
-activations (rw)   :   9,932 B (9.70 KiB) (1 segment) *                                                                     
-ram (total)        :   9,932 B (9.70 KiB) = 9,932 + 0 + 0                                                                   
-----------------------------------------------------------------------------------------------------------------------------
+----------------------------------------------------------------------------------------------------------------------------------------------------------
+model file         :   /Users/basilvarghese/Documents/ENPM615/course proj/ml/out/face_cnn_int8.tflite                                                     
+type               :   tflite                                                                                                                             
+c_name             :   face                                                                                                                               
+compression        :   none                                                                                                                               
+options            :   allocate-inputs, allocate-outputs                                                                                                  
+optimization       :   balanced                                                                                                                           
+target/series      :   stm32h7                                                                                                                            
+workspace dir      :   /private/tmp/claude-501/-Users-basilvarghese-Documents-ENPM615-course-proj/ca97dd0e-5236-4e96-9c37-85eee1ac55bb/scratchpad/genws   
+output dir         :   /private/tmp/claude-501/-Users-basilvarghese-Documents-ENPM615-course-proj/ca97dd0e-5236-4e96-9c37-85eee1ac55bb/scratchpad/gen     
+model_fmt          :   ss/sa per channel                                                                                                                  
+model_name         :   face_cnn_int8                                                                                                                      
+model_hash         :   0x0a9a16144b3fb3a4355825dcc101f679                                                                                                 
+params #           :   3,505 items (3.94 KiB)                                                                                                             
+----------------------------------------------------------------------------------------------------------------------------------------------------------
+input 1/1          :   'serving_default_crop0', int8(1x64x64x1), 4.00 KBytes, QLinear(0.003921569,-128,int8), activations                                 
+output 1/1         :   'nl_9', int8(1x1), 1 Bytes, QLinear(0.003906250,-128,int8), activations                                                            
+macc               :   205,554                                                                                                                            
+weights (ro)       :   4,036 B (3.94 KiB) (1 segment) / -9,984(-71.2%) vs float model                                                                     
+activations (rw)   :   9,932 B (9.70 KiB) (1 segment) *                                                                                                   
+ram (total)        :   9,932 B (9.70 KiB) = 9,932 + 0 + 0                                                                                                 
+----------------------------------------------------------------------------------------------------------------------------------------------------------
 (*) 'input'/'output' buffers are allocated in the activations buffer
 
 Model name - face_cnn_int8
@@ -237,44 +237,13 @@ m_id   name                    c_macc                    c_rom                  
 9      nl_9                    |                  0.0%   |                  0.0%   [12]     
 ------ ----------------------- ------------------------- ------------------------- -------- 
 macc=205,554 weights=4,036 act=9,932 ram_io=0
- 
- Requested memory size by section - "stm32h7" target
- ------------------------------ -------- -------- ------- -------- 
- module                             text   rodata    data      bss 
- ------------------------------ -------- -------- ------- -------- 
- NetworkRuntime1020_CM7_GCC.a     25,288        0       0        0 
- face.o                              968    1,734   4,748      264 
- face_data.o                          48       16      88        0 
- lib (toolchain)*                    104        0       0        0 
- ------------------------------ -------- -------- ------- -------- 
- RT total**                       26,408    1,750   4,836      264 
- ------------------------------ -------- -------- ------- -------- 
- weights                               0    4,040       0        0 
- activations                           0        0       0    9,932 
- io                                    0        0       0        0 
- ------------------------------ -------- -------- ------- -------- 
- TOTAL                            26,408    5,790   4,836   10,196 
- ------------------------------ -------- -------- ------- -------- 
- *  toolchain objects (libm/libgcc*)
- ** RT AI runtime objects (kernels+infrastructure)
-  
-  Summary - "stm32h7" target
-  ---------------------------------------------------
-               FLASH (ro)      %*   RAM (rw)       % 
-  ---------------------------------------------------
-  RT total         32,994   89.1%      5,100   33.9% 
-  ---------------------------------------------------
-  TOTAL            37,034             15,032         
-  ---------------------------------------------------
-  *  rt/total
-
 
 Generated files (7)
------------------------------------------------------------------- 
-/Users/basilvarghese/.stm32cubemx/face_output/face_data_params.h   
-/Users/basilvarghese/.stm32cubemx/face_output/face_data_params.c   
-/Users/basilvarghese/.stm32cubemx/face_output/face_data.h          
-/Users/basilvarghese/.stm32cubemx/face_output/face_data.c          
-/Users/basilvarghese/.stm32cubemx/face_output/face_config.h        
-/Users/basilvarghese/.stm32cubemx/face_output/face.h               
-/Users/basilvarghese/.stm32cubemx/face_output/face.c               
+--------------------------------------------------------------------------------------------------------------------------------------------------- 
+/private/tmp/claude-501/-Users-basilvarghese-Documents-ENPM615-course-proj/ca97dd0e-5236-4e96-9c37-85eee1ac55bb/scratchpad/gen/face_data_params.h   
+/private/tmp/claude-501/-Users-basilvarghese-Documents-ENPM615-course-proj/ca97dd0e-5236-4e96-9c37-85eee1ac55bb/scratchpad/gen/face_data_params.c   
+/private/tmp/claude-501/-Users-basilvarghese-Documents-ENPM615-course-proj/ca97dd0e-5236-4e96-9c37-85eee1ac55bb/scratchpad/gen/face_data.h          
+/private/tmp/claude-501/-Users-basilvarghese-Documents-ENPM615-course-proj/ca97dd0e-5236-4e96-9c37-85eee1ac55bb/scratchpad/gen/face_data.c          
+/private/tmp/claude-501/-Users-basilvarghese-Documents-ENPM615-course-proj/ca97dd0e-5236-4e96-9c37-85eee1ac55bb/scratchpad/gen/face_config.h        
+/private/tmp/claude-501/-Users-basilvarghese-Documents-ENPM615-course-proj/ca97dd0e-5236-4e96-9c37-85eee1ac55bb/scratchpad/gen/face.h               
+/private/tmp/claude-501/-Users-basilvarghese-Documents-ENPM615-course-proj/ca97dd0e-5236-4e96-9c37-85eee1ac55bb/scratchpad/gen/face.c               

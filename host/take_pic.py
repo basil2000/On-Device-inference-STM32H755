@@ -138,10 +138,12 @@ def wait_job_result(ser, timeout_s=10.0):
     score = the CNN's int8 output q, P(me) = (q + 128) / 256.
     Returns ({"faces": {slot: (x, y, w, h) or None}, "score": {slot: q or None},
               "us": {slot: detect us}, "us_cls": {slot: classify us},
-              "decision": "MATCH" | "NO_MATCH", "yes": n}, None)
+              "decision": "MATCH" | "NO_MATCH", "yes": n,
+              "wait_ms": time from this call (just after the last ACK) to the RESULT line}, None)
     or (None, error text)."""
     faces, score, us, us_cls, result = {}, {}, {}, {}, None
-    deadline = time.monotonic() + timeout_s
+    t0 = time.monotonic()
+    deadline = t0 + timeout_s
     while result is None:
         left = deadline - time.monotonic()
         line = protocol.wait_reply(ser, lambda l: l.startswith(("FACE ", "TIME ", "RESULT ", "ERR")),
@@ -160,7 +162,7 @@ def wait_job_result(ser, timeout_s=10.0):
         else:
             result = (p[1], int(p[2].split("/")[0]))
     return {"faces": faces, "score": score, "us": us, "us_cls": us_cls,
-            "decision": result[0], "yes": result[1]}, None
+            "decision": result[0], "yes": result[1], "wait_ms": (time.monotonic() - t0) * 1000}, None
 
 
 def board_threshold():
@@ -195,7 +197,8 @@ def print_job_result(res, err):
             what = "x={} y={} w={} h={}".format(*box).ljust(22) + f"P(me)={(q + 128) / 256:.2f} -> {vote}".ljust(22)
         print(f"  photo {slot + 1}: {what} detect {res['us'][slot] / 1000:5.1f} ms, "
               f"CNN {res['us_cls'][slot] / 1000:4.1f} ms")
-    print(f"RESULT: {res['decision']} ({res['yes']} of 6 photos voted 'me'; 4 needed)")
+    print(f"RESULT: {res['decision']} ({res['yes']} of 6 photos voted 'me'; 4 needed), "
+          f"{res['wait_ms']:.0f} ms after the last photo was stored")
 
 
 def box_on_photo(box, photo_w, photo_h):

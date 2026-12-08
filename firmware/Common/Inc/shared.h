@@ -56,8 +56,10 @@ typedef struct { uint8_t px[NUM_SLOTS][FRAME_BYTES]; } frame_store_t;
 typedef struct {
     volatile uint32_t     magic;            /* SHARED_MAGIC once the M7 has initialised it */
     volatile uint32_t     cm7_ready;
-    volatile uint32_t     job_id;
-    volatile uint8_t      slot_valid_mask;  /* bit i = slot i decoded + stored */
+    /* Pipelined processing (DESIGN.md 7.10). The M4 owns session_id and the mask;
+       the M7 stamps every result it writes with the session it belongs to. */
+    volatile uint32_t     session_id;       /* +1 on arm and when a session is retired */
+    volatile uint8_t      slot_valid_mask;  /* bit i = slot i stored, current session */
     volatile uint16_t     src_w[NUM_SLOTS], src_h[NUM_SLOTS];  /* original photo size */
     volatile job_status_t status;
     volatile decision_t   decision;
@@ -66,6 +68,9 @@ typedef struct {
     volatile int8_t       score_q[NUM_SLOTS];
     volatile uint32_t     detect_cycles[NUM_SLOTS];
     volatile uint32_t     classify_cycles[NUM_SLOTS];
+    volatile uint32_t     res_sid[NUM_SLOTS];  /* session of box/score/cycles [i] (M7) */
+    volatile uint32_t     result_sid;          /* session of decision/votes/status (M7) */
+    volatile uint32_t     m7_discards;         /* slots dropped: session changed (M7) */
 
 } shared_ctrl_t;
 

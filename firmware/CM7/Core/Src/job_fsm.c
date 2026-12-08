@@ -3,15 +3,21 @@
   * @file    job_fsm.c
   * @brief   FSM-6: the Cortex-M7 job controller (DESIGN.md 7.6).
   *
-  *  BOOT -> READY -> WAIT_JOB -> PREPARE -> PROCESS (x6) -> PUBLISH -> WAIT_JOB
+  *  BOOT -> READY -> WAIT_JOB -> SCAN -> PROCESS(i) -> SCAN -> ... -> DECIDE -> WAIT_JOB
   *
-  *  M10 version: INIT creates the CNN (X-CUBE-AI network "face"); if that
-  *  fails the M7 never announces READY (FAULT; the M4 reports ERR CM7).
-  *  PROCESS runs FSM-7 on each 160x120 slot: copy the slot into M7 memory,
-  *  EQUALIZE, DETECT + GROUP (Viola-Jones), keep the largest face, CROP +
-  *  NORMALIZE (64x64), CLASSIFY (int8 CNN) -> score_q. DECIDE: a photo votes
-  *  "me" if it has a face and score_q >= FACE_THRESHOLD_Q; MATCH if at least
-  *  VOTE_THRESHOLD (4) of the 6 vote "me". SELF_TEST is done from the Mac
+  *  Pipelined (DESIGN.md 7.10): the M4 rings HSEM_JOB after every stored photo,
+  *  so the M7 processes photo i while photo i+1 is still arriving. Each wake-up
+  *  SCANs for slots that are stored (slot_valid_mask) and not yet done for the
+  *  current session (res_sid[i] != session_id); doorbells are never counted.
+  *
+  *  INIT creates the CNN (X-CUBE-AI network "face"); if that fails the M7 never
+  *  announces READY (FAULT; the M4 reports ERR CM7). PROCESS runs FSM-7 on one
+  *  160x120 slot: copy the slot into M7 memory, re-check the session (discard a
+  *  copy that may be mixed), EQUALIZE, DETECT + GROUP (Viola-Jones), keep the
+  *  largest face, CROP + NORMALIZE (64x64), CLASSIFY (int8 CNN) -> score_q, then
+  *  publish the result stamped with its session. DECIDE (all 6 done): a photo
+  *  votes "me" if it has a face and score_q >= FACE_THRESHOLD_Q; MATCH if at
+  *  least VOTE_THRESHOLD (4) of the 6 vote "me". SELF_TEST is done from the Mac
   *  instead (tools/check_board_cnn.py compares every score with TFLite).
   *
   *  Cache coherency (DESIGN.md 5.3): the M7 has a data cache, the M4 does not.
@@ -71,35 +77,18 @@ static int8_t cnn_score(const uint8_t *px)
   return ((const int8_t *)face_out[0].data)[0];
 }
 
-/* EQUALIZE, DETECT + GROUP on slot i; store the largest face (or found = 0).
-   Returns the index of that face in boxes[] or -1; boxes[] is the caller's. */
-static int detect_slot(uint32_t i, vj_box_t *boxes)
+/* EQUALIZE, DETECT + GROUP on the private copy `frame`. Returns the index of the
+   largest face in boxes[] (the caller's array) or -1. */
+static int detect_face(vj_box_t *boxes)
 {
-  int n;
-
-  memcpy(frame, (const void *)FRAME_STORE->px[i], FRAME_BYTES);
   vj_equalize(frame, frame, FRAME_BYTES);
-  n = vj_detect(&vj_frontalface, frame, FRAME_W, FRAME_H, &det_params, boxes, 16, NULL);
+  int n = vj_detect(&vj_frontalface, frame, FRAME_W, FRAME_H, &det_params, boxes, 16, NULL);
 
   int best = -1, best_area = 0;
   for (int k = 0; k < n; k++)
   {
     int area = boxes[k].w * boxes[k].h;
     if (area > best_area) { best_area = area; best = k; }
-  }
-  if (best >= 0)
-  {
-    SHARED_CTRL->box[i].found = 1;
-    SHARED_CTRL->box[i].x = (uint8_t)boxes[best].x;
-    SHARED_CTRL->box[i].y = (uint8_t)boxes[best].y;
-    SHARED_CTRL->box[i].w = (uint8_t)boxes[best].w;
-    SHARED_CTRL->box[i].h = (uint8_t)boxes[best].h;
-  }
-  else
-  {
-    SHARED_CTRL->box[i].found = 0;
-    SHARED_CTRL->box[i].x = SHARED_CTRL->box[i].y = 0;
-    SHARED_CTRL->box[i].w = SHARED_CTRL->box[i].h = 0;
   }
   return best;
 }
@@ -169,46 +158,118 @@ void job_announce_ready(void)                                       /* row 4 */
   }
 }
 
-/* ---------------- the job ---------------- */
-static void run_job(void)
+/* ---------------- the job (DESIGN.md 7.10) ---------------- */
+
+/* PROCESS slot i for session s. The result is published only if the session is
+   still s at the end; otherwise it is dropped (m7_discards). */
+static void process_slot(uint32_t i, uint32_t s)
 {
-  /* PREPARE (rows 5, 6) */
-  if (!cnn_ok || SHARED_CTRL->magic != SHARED_MAGIC || SHARED_CTRL->slot_valid_mask != 0x3FU)
+  const uint8_t bit = (uint8_t)(1U << i);
+  vj_box_t boxes[16];
+  uint32_t t0 = DWT->CYCCNT;
+
+  /* 1-3: fresh private copy, then make sure the slot still belonged to session s
+     for the whole copy (a new session may already be writing its photos). */
+  SCB_InvalidateDCache_by_Addr((void *)FRAME_STORE->px[i], FRAME_BYTES);
+  memcpy(frame, (const void *)FRAME_STORE->px[i], FRAME_BYTES);
+  __DMB();
+  if (SHARED_CTRL->session_id != s || !(SHARED_CTRL->slot_valid_mask & bit))
   {
-    SHARED_CTRL->status = JOB_ERROR;
-  }
-  else
-  {
-    uint8_t yes = 0;
-    SHARED_CTRL->status = JOB_RUNNING;
-    for (uint32_t i = 0; i < NUM_SLOTS; i++)                       /* row 7 */
-    {
-      vj_box_t boxes[16];
-      uint32_t t0 = DWT->CYCCNT;
-      SCB_InvalidateDCache_by_Addr((void *)FRAME_STORE->px[i], FRAME_BYTES);
-      int best = detect_slot(i, boxes);
-      uint32_t t1 = DWT->CYCCNT;
-      int8_t score = -128;                         /* NO_FACE: score -128, vote NO */
-      if (best >= 0)
-      {
-        vj_crop(frame, FRAME_W, FRAME_H, &boxes[best], VJ_CROP_MARGIN, crop, VJ_CROP_SIZE);
-        score = cnn_score(crop);
-      }
-      SHARED_CTRL->score_q[i]         = score;
-      SHARED_CTRL->detect_cycles[i]   = t1 - t0;
-      SHARED_CTRL->classify_cycles[i] = DWT->CYCCNT - t1;
-      if (best >= 0 && score >= FACE_THRESHOLD_Q) yes++;
-    }
-    SHARED_CTRL->yes_votes = yes;                                  /* row 8 */
-    SHARED_CTRL->decision  = (yes >= VOTE_THRESHOLD) ? DEC_MATCH : DEC_NO_MATCH;
-    SHARED_CTRL->status    = JOB_DONE;
+    SHARED_CTRL->m7_discards++;
+    return;
   }
 
-  /* PUBLISH (row 9) */
+  /* 4: the vision pipeline on the private copy (no shared memory touched). */
+  int best = detect_face(boxes);
+  uint32_t t1 = DWT->CYCCNT;
+  int8_t score = -128;                             /* NO_FACE: score -128, vote NO */
+  if (best >= 0)
+  {
+    vj_crop(frame, FRAME_W, FRAME_H, &boxes[best], VJ_CROP_MARGIN, crop, VJ_CROP_SIZE);
+    score = cnn_score(crop);
+  }
+  uint32_t t2 = DWT->CYCCNT;
+
+  /* 5: publish, stamped with the session: data, DMB, then the stamp. */
+  __DMB();
+  if (SHARED_CTRL->session_id != s)                /* cancelled meanwhile */
+  {
+    SHARED_CTRL->m7_discards++;
+    return;
+  }
+  volatile face_box_t *b = &SHARED_CTRL->box[i];
+  b->found = (best >= 0);
+  b->x = (best >= 0) ? (uint8_t)boxes[best].x : 0;
+  b->y = (best >= 0) ? (uint8_t)boxes[best].y : 0;
+  b->w = (best >= 0) ? (uint8_t)boxes[best].w : 0;
+  b->h = (best >= 0) ? (uint8_t)boxes[best].h : 0;
+  SHARED_CTRL->score_q[i]         = score;
+  SHARED_CTRL->detect_cycles[i]   = t1 - t0;
+  SHARED_CTRL->classify_cycles[i] = t2 - t1;
+  __DMB();
+  SHARED_CTRL->res_sid[i] = s;
+}
+
+static int all_done(uint32_t s)
+{
+  for (uint32_t i = 0; i < NUM_SLOTS; i++)
+    if (SHARED_CTRL->res_sid[i] != s) return 0;
+  return 1;
+}
+
+/* DECIDE + PUBLISH (rows 8, 9) for session s: the 4-of-6 vote, then the stamp,
+   then the doorbell to the M4. `status` says DONE or ERROR. */
+static void publish(uint32_t s, job_status_t status)
+{
+  if (status == JOB_DONE)
+  {
+    uint8_t yes = 0;
+    for (uint32_t i = 0; i < NUM_SLOTS; i++)
+      if (SHARED_CTRL->box[i].found && SHARED_CTRL->score_q[i] >= FACE_THRESHOLD_Q) yes++;
+    SHARED_CTRL->yes_votes = yes;
+    SHARED_CTRL->decision  = (yes >= VOTE_THRESHOLD) ? DEC_MATCH : DEC_NO_MATCH;
+  }
+  SHARED_CTRL->status = status;
+  __DMB();
+  if (SHARED_CTRL->session_id != s) return;        /* retired meanwhile: nobody waits */
+  SHARED_CTRL->result_sid = s;
   __DMB();
   if (HAL_HSEM_FastTake(HSEM_RESULT) == HAL_OK)
   {
     HAL_HSEM_Release(HSEM_RESULT, 0);
+  }
+}
+
+/* SCAN: process every stored slot of the current session that is not done yet,
+   re-reading the session after each one; then decide once all 6 are done. */
+static void run_jobs(void)
+{
+  for (;;)
+  {
+    uint32_t s = SHARED_CTRL->session_id;
+    __DMB();
+    uint8_t mask = SHARED_CTRL->slot_valid_mask;
+
+    if (!cnn_ok || SHARED_CTRL->magic != SHARED_MAGIC)       /* cannot process */
+    {
+      if (mask == 0x3FU && SHARED_CTRL->result_sid != s) publish(s, JOB_ERROR);
+      return;
+    }
+
+    int next = -1;
+    for (uint32_t i = 0; i < NUM_SLOTS && next < 0; i++)
+      if ((mask & (1U << i)) && SHARED_CTRL->res_sid[i] != s) next = (int)i;
+
+    if (next >= 0)
+    {
+      process_slot((uint32_t)next, s);
+      continue;                                    /* look again: more may have arrived */
+    }
+    if (mask == 0x3FU && all_done(s) && SHARED_CTRL->result_sid != s)
+    {
+      publish(s, JOB_DONE);
+    }
+    return;
   }
 }
 
@@ -217,7 +278,7 @@ void job_poll(void)
   if (job_pending)
   {
     job_pending = 0;
-    run_job();
+    run_jobs();
   }
   else
   {

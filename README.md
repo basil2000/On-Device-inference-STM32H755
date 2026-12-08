@@ -8,7 +8,7 @@ All image processing happens on the microcontroller; the Mac only takes the phot
 - **Cortex-M4 (200 MHz):** serial link, protocol, hardware JPEG decoder, shrinking to 160×120, button, LEDs
 - **Cortex-M7 (400 MHz):** job controller (gets the 6 photos from the M4, reports back),
   face detection (Viola-Jones, ~100 ms per photo), 64×64 face crop, int8 CNN (X-CUBE-AI,
-  3 ms), 4-of-6 vote
+  3 ms), 4-of-6 vote. It works on each photo while the next one is still arriving.
 
 The full specification (requirements, protocol, memory map, state machines, milestones) is
 in **[DESIGN.md](DESIGN.md)**. This README is the practical guide: how to run it, and the
@@ -30,6 +30,7 @@ project-specific settings you need to know before changing the CubeMX project.
 | M9 CNN trained (first model) | done for now: 15.7 KB int8 model; preliminary, only 64 photos of you (DESIGN.md §8.4) |
 | M10 CNN on the M7 | done: X-CUBE-AI, scores = TFLite exactly, 3 ms per photo; RESULT MATCH / NO_MATCH. Third model (617 photos of you, home + classroom): live test MATCH 6/6 in the classroom |
 | M11 LEDs | done: green / red blinking for the result, red steady on error; stays until the next button press |
+| Pipeline (DESIGN.md §7.10) | done: the M7 processes each photo while the next arrives; RESULT 150 ms after the last photo (840 ms before) |
 | M12 | evaluation |
 
 ## Quick start

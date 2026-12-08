@@ -292,8 +292,8 @@ typedef struct { uint8_t px[NUM_SLOTS][FRAME_BYTES]; } frame_store_t;
 typedef struct {
     volatile uint32_t     magic;            /* 0xFACEFACE */
     volatile uint32_t     cm7_ready;
-    volatile uint32_t     job_id;
-    volatile uint8_t      slot_valid_mask;  /* bit i = slot i decoded + stored */
+    volatile uint32_t     session_id;       /* M4: +1 on arm / cancel / error; starts at 1 (7.10) */
+    volatile uint8_t      slot_valid_mask;  /* bit i = slot i stored, current session */
     volatile uint16_t     src_w[NUM_SLOTS], src_h[NUM_SLOTS];  /* original photo size */
     volatile job_status_t status;
     volatile decision_t   decision;
@@ -302,6 +302,9 @@ typedef struct {
     volatile int8_t       score_q[NUM_SLOTS];
     volatile uint32_t     detect_cycles[NUM_SLOTS];
     volatile uint32_t     classify_cycles[NUM_SLOTS];
+    volatile uint32_t     res_sid[NUM_SLOTS];  /* M7: session of box/score/cycles [i] */
+    volatile uint32_t     result_sid;          /* M7: session of decision/votes/status */
+    volatile uint32_t     m7_discards;         /* M7: results dropped, session changed */
 } shared_ctrl_t;
 #define SHARED_CTRL  ((shared_ctrl_t *) 0x38000000UL)   /* the M7 clears it before waking the M4 */
 ```
@@ -312,6 +315,16 @@ The receiver enables the HSEM notification interrupt for a semaphore ID. The sen
 `HAL_HSEM_FastTake(id)` and then `HAL_HSEM_Release(id, 0)`, which fires
 `HAL_HSEM_FreeCallback()` on the receiver. The data lives in `shared_ctrl_t`, and the HSEM
 is only a doorbell.
+
+| ID | Direction | Rung when |
+|----|-----------|-----------|
+| 0 `HSEM_CM7_READY` | M7 → M4 | the M7 has finished INIT (also the CubeMX boot sync) |
+| 1 `HSEM_JOB` | M4 → M7 | after **every** stored photo: "go and look" (pipelined, 7.10) |
+| 2 `HSEM_RESULT` | M7 → M4 | all 6 photos of the current session are processed and decided |
+
+A pending notification is a single flag, so the M7 never counts doorbells: each wake-up scans
+the slots (7.10). Data is always written first, then `__DMB()`, then the bit or stamp that
+publishes it, then the doorbell.
 
 ---
 
@@ -414,17 +427,17 @@ stateDiagram-v2
     WAIT_CM7 --> IDLE : EV_CM7_READY / send READY
     WAIT_CM7 --> ERROR : 3 s timeout / ERR CM7
 
-    IDLE --> ARMED : EV_BTN / n=0, clear slots, send ARMED
+    IDLE --> ARMED : EV_BTN / n=0, clear slots, new session_id, send ARMED
     IDLE --> IDLE : photo frame / NAK NOT_ARMED
 
     ARMED --> ARMED : photo frame / pass to FSM-3
-    ARMED --> ARMED : EV_PHOTO_OK [n<5] / n++, LED pulse
+    ARMED --> ARMED : EV_PHOTO_OK [n<5] / publish slot n, ring HSEM_JOB, n++
     ARMED --> ARMED : EV_PHOTO_FAIL / wait for Mac to resend
-    ARMED --> PROC_WAIT : EV_PHOTO_OK [n==5] / post job, ring HSEM_JOB
-    ARMED --> IDLE : EV_BTN or CANCEL / abort decoder, send CANCELLED
-    ARMED --> ERROR : 60 s no data / ERR TIMEOUT
+    ARMED --> PROC_WAIT : EV_PHOTO_OK [n==5] / publish slot 5, ring HSEM_JOB
+    ARMED --> IDLE : EV_BTN or CANCEL / abort decoder, retire session, send CANCELLED
+    ARMED --> ERROR : 60 s no data / retire session, ERR TIMEOUT
 
-    PROC_WAIT --> SHOW_RESULT : EV_RESULT [DONE] / send FACE lines + RESULT
+    PROC_WAIT --> SHOW_RESULT : EV_RESULT [DONE, result_sid ok] / send FACE lines + RESULT
     PROC_WAIT --> ERROR : EV_RESULT [ERROR] or 5 s timeout
     PROC_WAIT --> PROC_WAIT : photo frame / NAK BUSY
     PROC_WAIT --> PROC_WAIT : EV_BTN / ignored
@@ -437,21 +450,21 @@ stateDiagram-v2
 
 | # | Current | Event | Guard | Action | Next |
 |---|---------|-------|-------|--------|------|
-| 1 | BOOT | init done | — | init GPIO, USART3+DMA, CRC, JPEG codec, HSEM notify IDs 0, 2 | WAIT_CM7 |
+| 1 | BOOT | init done | — | init GPIO, USART3+DMA, CRC, JPEG codec, HSEM notify IDs 0, 2; `session_id` = 1 | WAIT_CM7 |
 | 2 | WAIT_CM7 | EV_CM7_READY | `cm7_ready==1` | send `READY` | IDLE |
 | 3 | WAIT_CM7 | EV_TICK | t > 3 s | send `ERR CM7` | ERROR |
-| 4 | IDLE | EV_BTN | — | `slot_valid_mask=0`, n=0, `job_id++`, send `ARMED` | ARMED |
+| 4 | IDLE | EV_BTN | — | n=0, `slot_valid_mask=0`, `__DMB()`, `session_id++`, send `ARMED` | ARMED |
 | 5 | IDLE | PHOTO_* frame | — | send `NAK <slot> - NOT_ARMED` | IDLE |
 | 6 | ARMED | PHOTO_* frame | — | forward to FSM-3, reset inactivity timer | ARMED |
-| 7 | ARMED | EV_PHOTO_OK | n < 5 | set bit n, n++, LED pulse | ARMED |
+| 7 | ARMED | EV_PHOTO_OK | n < 5 | `__DMB()`, set bit n, `__DMB()`, ring `HSEM_JOB` (the M7 starts on this photo), n++ | ARMED |
 | 8 | ARMED | EV_PHOTO_FAIL | — | (FSM-3 already sent NAK) | ARMED |
-| 9 | ARMED | EV_PHOTO_OK | n == 5 | set bit 5, `status=PENDING`, `__DMB()`, ring `HSEM_JOB` | PROC_WAIT |
-| 10 | ARMED | EV_BTN / CANCEL | — | FSM-3 abort, send `CANCELLED` | IDLE |
-| 11 | ARMED | EV_TICK | idle > 60 s | FSM-3 abort, send `ERR TIMEOUT` | ERROR |
-| 12 | PROC_WAIT | EV_RESULT | DONE | send 6 × `FACE …` + `RESULT …`, LED ← decision | SHOW_RESULT |
-| 13 | PROC_WAIT | EV_RESULT / EV_TICK | ERROR or t > 5 s | send `ERR PROC` | ERROR |
+| 9 | ARMED | EV_PHOTO_OK | n == 5 | as #7 for slot 5 | PROC_WAIT |
+| 10 | ARMED | EV_BTN / CANCEL | — | FSM-3 abort, retire the session (`slot_valid_mask=0`, `__DMB()`, `session_id++`), send `CANCELLED` | IDLE |
+| 11 | ARMED | EV_TICK | idle > 60 s | FSM-3 abort, retire the session, send `ERR TIMEOUT` | ERROR |
+| 12 | PROC_WAIT | EV_RESULT | `result_sid == session_id`, DONE | send 6 × `FACE …`, 6 × `TIME …`, `RESULT …`, LED ← decision. A result of another session is ignored. | SHOW_RESULT |
+| 13 | PROC_WAIT | EV_RESULT / EV_TICK | ERROR or t > 5 s | retire the session, send `ERR PROC` | ERROR |
 | 14 | PROC_WAIT | PHOTO_* frame | — | send `NAK <slot> - BUSY` | PROC_WAIT |
-| 15 | PROC_WAIT | EV_BTN | — | ignored: the M7 job always runs to completion (≤ 6 × 150 ms, NFR-3) | PROC_WAIT |
+| 15 | PROC_WAIT | EV_BTN | — | ignored: only the last photo is left on the M7 (~0.15 s) | PROC_WAIT |
 | 16 | SHOW_RESULT | EV_TICK | t > 5 s | — | IDLE |
 | 17 | SHOW_RESULT | EV_BTN | — | same as #4 | ARMED |
 | 18 | ERROR | EV_TICK | t > 3 s | — (red LED stays on) | IDLE |
@@ -623,13 +636,13 @@ stateDiagram-v2
     SELF_TEST --> FAULT : mismatch
     READY --> WAIT_JOB : cm7_ready=1, ring HSEM_CM7_READY
     WAIT_JOB --> WAIT_JOB : no event / WFI sleep
-    WAIT_JOB --> PREPARE : EV_JOB (HSEM_JOB)
-    PREPARE --> PROCESS : magic ok and mask==0x3F / status=RUNNING, i=0
-    PREPARE --> PUBLISH : invalid job / status=ERROR
-    PROCESS --> PROCESS : i<6 / run FSM-7 on slot i, i++
-    PROCESS --> DECIDE : i==6
+    WAIT_JOB --> SCAN : EV_JOB (HSEM_JOB, after every stored photo)
+    SCAN --> PROCESS : slot i stored and res_sid[i] != session_id
+    PROCESS --> SCAN : result stamped with its session (or discarded)
+    SCAN --> DECIDE : all 6 res_sid == session_id, not yet published
+    SCAN --> WAIT_JOB : nothing to do
     DECIDE --> PUBLISH : decision = yes_votes>=4 ? MATCH : NO_MATCH
-    PUBLISH --> WAIT_JOB : status=DONE, DMB, ring HSEM_RESULT
+    PUBLISH --> WAIT_JOB : status=DONE, DMB, result_sid, ring HSEM_RESULT
     FAULT --> FAULT : status=ERROR, cm7_ready=0, halt
 ```
 
@@ -639,15 +652,17 @@ stateDiagram-v2
 | 2 | INIT | `ai_face_create_and_init()` OK | — | SELF_TEST |
 | 3 | SELF_TEST | golden 160×120 image → expected box (±1 px) and score (±1) | — (done from the Mac instead, see notes) | READY |
 | 4 | READY | — | `cm7_ready=1`, `__DMB()`, ring HSEM 0, enable notify on HSEM 1 | WAIT_JOB |
-| 5 | WAIT_JOB | HSEM 1 notification | — | PREPARE |
-| 6 | PREPARE | `magic` OK and `slot_valid_mask == 0x3F` | `status=RUNNING` | PROCESS |
-| 7 | PROCESS (×6) | — | invalidate slot i cache, run FSM-7, store box, score, cycles | PROCESS / DECIDE |
-| 8 | DECIDE | — | majority vote | PUBLISH |
-| 9 | PUBLISH | — | `status=DONE`, `__DMB()`, ring HSEM 2 | WAIT_JOB |
+| 5 | WAIT_JOB | HSEM 1 notification | — | SCAN |
+| 6 | SCAN | a stored slot i with `res_sid[i] != session_id` | — | PROCESS(i) |
+| 7 | PROCESS(i) | — | invalidate slot i cache, copy it, re-check the session (else discard), run FSM-7 on the copy, re-check, store box, score, cycles, `__DMB()`, `res_sid[i] = s` | SCAN |
+| 8 | SCAN → DECIDE | all 6 stamped with the current session, `result_sid` not | majority vote | PUBLISH |
+| 9 | PUBLISH | session unchanged | `status=DONE`, `__DMB()`, `result_sid = s`, `__DMB()`, ring HSEM 2 | WAIT_JOB |
 
 Implementation notes (`CM7/Core/Src/job_fsm.c`):
-- **M10 version:** INIT creates the X-CUBE-AI network `face`. If that fails the M7 never
-  sets `cm7_ready`, so the M4 reports `ERR CM7` (FAULT). PROCESS runs all of FSM-7 on each
+- **Pipelined (7.10):** `run_jobs()` (SCAN), `process_slot()` (PROCESS), `publish()`
+  (DECIDE + PUBLISH). The M7 processes each photo while the next one arrives.
+- INIT creates the X-CUBE-AI network `face`. If that fails the M7 never
+  sets `cm7_ready`, so the M4 reports `ERR CM7` (FAULT). PROCESS runs all of FSM-7 on one
   slot: copy the slot into M7 memory (AXI SRAM, cached, because the detector reads it many
   times), EQUALIZE, DETECT + GROUP, keep the largest face, CROP + NORMALIZE, CLASSIFY
   (`score_q[i]`; -128 when there is no face). Times: `detect_cycles[i]`,
@@ -850,15 +865,134 @@ sequenceDiagram
         J-->>M4: decode complete
         M4->>M4: slot k = sum / count
         M4->>Mac: ACK k 1920x1080
+        M4-->>M7: HSEM 1 (slot k stored)
+        Note over M7: while photo k+1 arrives: copy slot k, equalise, Haar detect, crop 64x64, CNN, stamp result
     end
-    M4-->>M7: HSEM 1 (job ready)
-    loop 6 images
-        M7->>M7: equalise, integral, Haar detect, crop 64x64, CNN
-    end
-    M7-->>M4: HSEM 2 (result)
+    M7->>M7: all 6 done: vote
+    M7-->>M4: HSEM 2 (result, ~0.15 s after the last ACK)
     M4->>M4: green or red blink
     M4->>Mac: FACE x6, RESULT MATCH 5/6
 ```
+
+### 7.10 Pipelined processing: the M7 works while the next photo arrives
+
+**Status: implemented and measured** (tag `v2-pipeline`; the version without it is tag
+`v1-batch`). Results at the end of this section.
+
+**Goal.** Today the M7 sleeps during the whole transfer and processes the 6 photos only after
+the 6th has arrived. With the pipeline the M4 rings the M7 after **every** stored photo, so the
+M7 processes photo *i* while photo *i+1* is still on the wire.
+
+| Step | Time |
+|------|------|
+| Transfer, 6 photos (1080p JPEG, ~220 KB each) | ~16 s |
+| M7 per photo (detect ~100 ms + CNN 3 ms) | ~0.1 s |
+| Wait from the last ACK to RESULT, today | ~6 × 0.1 s ≈ 0.6 s or more |
+| Wait from the last ACK to RESULT, pipelined | ~0.1 s (only the last photo is left) |
+
+The serial link stays the bottleneck (lower camera resolution is the large speed-up); the
+pipeline shortens the wait at the end and uses both cores at the same time.
+
+**What stays the same:** the serial protocol and all Mac scripts; the M4's receive, decode and
+shrink; the per-photo vision steps on the M7 (detect, crop, CNN, vote).
+
+**Key idea: a session number on everything.** `job_id` becomes `session_id` and goes up when a
+session starts, and also when one is cancelled or fails ("retired"). The M7 stamps every result
+with the session number it was working for; the M4 accepts only results with the current number.
+Results of an old session can never mix into a new one.
+
+**Shared memory changes** (`shared.h`, SRAM4, not cacheable on the M7):
+
+| Field | Written by | Meaning |
+|-------|-----------|---------|
+| `session_id` (was `job_id`) | M4 | current session; +1 on arm and on cancel / timeout / error |
+| `slot_valid_mask` | M4 | bit *i* = slot *i* holds a finished photo **of the current session** |
+| `res_sid[6]` (new) | M7 | session that `box[i]`, `score_q[i]` and the cycle counts belong to |
+| `result_sid` (new) | M7 | session that `decision`, `yes_votes` and `status` belong to |
+| `m7_discards` (new) | M7 | count of slots the M7 threw away because the session changed (test aid) |
+
+**Publishing rule (both cores):** write the data, `__DMB()`, then write the stamp or bit that
+says "ready". A reader checks the stamp first, then reads the data. The stamp is never visible
+before the data it vouches for.
+
+**Doorbells:**
+
+| HSEM | Today | Pipelined |
+|------|-------|-----------|
+| 1 JOB, M4 → M7 | once, after photo 6 | after every stored photo; it only means "go and look" |
+| 2 RESULT, M7 → M4 | after the 6 results | the same: when all 6 slots of the current session are done |
+
+A pending HSEM interrupt is a single flag, so two doorbells while the M7 is busy look like one.
+The M7 therefore never counts doorbells: each time it wakes it **scans** for slots that are valid
+and not yet done for the current session.
+
+**M4 changes (FSM-1):**
+
+| Row | Today | Pipelined |
+|-----|-------|-----------|
+| #4 arm | mask = 0, `job_id++` | mask = 0 → `__DMB()` → `session_id++` (order matters: case 1 below) |
+| #7 photo *n* stored (n < 5) | set bit *n*, n++ | `__DMB()` (slot pixels written) → set bit *n* → `__DMB()` → ring JOB, n++ |
+| #9 photo 6 stored | set bit 5, ring JOB, PROC_WAIT | as #7, then PROC_WAIT |
+| #10, #11, #13 cancel / timeout / error | to IDLE / ERROR | also retire: mask = 0 → `__DMB()` → `session_id++` |
+| #12 RESULT | send the lines | only if `result_sid == session_id`, otherwise ignore (stay in PROC_WAIT) |
+
+PROC_WAIT now lasts ~0.1 s, so the yellow "processing" blinking is very short. The 5 s safety
+timeout stays.
+
+**M7 changes (FSM-6): `run_job` becomes a scan loop.**
+```
+on every wake-up (doorbell):
+  loop:
+    s = session_id                                    (read once)
+    a slot i with (bit i set in slot_valid_mask) and (res_sid[i] != s)?
+      yes -> PROCESS(i, s), then loop again
+      no  -> if all six res_sid[i] == s and result_sid != s: DECIDE(s)
+             back to sleep (WFI)
+
+PROCESS(i, s):
+  1. invalidate the D-cache lines of slot i
+  2. copy slot i into the M7's own buffer                         ~20 us
+  3. __DMB(); session_id still s and bit i still set?  no -> discard the copy (m7_discards++)
+  4. detect + crop + CNN on the private copy                        ~100 ms
+  5. session_id still s?  yes -> box[i], score_q[i], cycles; __DMB(); res_sid[i] = s
+                          no  -> discard (m7_discards++)
+
+DECIDE(s):
+  votes from box[i] / score_q[i] -> yes_votes, decision, status = DONE
+  __DMB(); result_sid = s; __DMB(); ring RESULT
+```
+
+**Cases that need care, and why each is safe:**
+
+| # | Situation | What could go wrong | Why it cannot |
+|---|-----------|--------------------|---------------|
+| 1 | Blue pressed while old slots are still marked valid | M7 reads the new session number with the old mask and processes old photos as new | M4 clears the mask **before** incrementing the number; the M7 sees either "old number, no slots" or "new number, no slots" |
+| 2 | Cancel while the M7 works on a slot | the old result appears in the next session | it is stamped with the old number and ignored; step 5 normally drops it |
+| 3 | A new session's photo lands in slot *i* while the M7 copies old slot *i* | a half-old, half-new copy | the number changed between steps 1 and 3, so the copy is discarded (the new photo needs ≥ 0.2 s to arrive, the copy 20 µs) |
+| 4 | Two doorbells while the M7 is busy | one is lost | the M7 scans instead of counting |
+| 5 | A photo fails and is sent again | M7 processes a broken slot | bit *i* is set only after a successful finish; each slot is written once per session |
+| 6 | The M7's cache holds old pixels of a slot | stale data | step 1 invalidates the slot's cache lines; the mailbox is never cached |
+| 7 | M4 writes slot *i+1* while the M7 copies slot *i* | bus interference | different addresses; the bus matrix serves both, at worst a few cycles slower |
+| 8 | DUMP after a cancelled session | — | it answers `EMPTY` (retiring clears the mask); completed sessions keep their slots for DUMP |
+| 9 | Right after reset the session number and all stamps would both be 0 | the M7 takes every slot as already done (found in testing: a session armed over the debug link, without `arm()`, timed out with `ERR PROC`) | the M4 starts a session number at boot (`session_init`), after the M7 has cleared the mailbox, so numbers start at 1 and 0 always means "no session" |
+
+**Tests:**
+1. Baseline: time from the last ACK to RESULT with the current firmware (the Mac scripts print it).
+2. Same answers: `tools/check_board_cnn.py --mix` still PASS (every score equal to TFLite).
+3. Speed-up: the same timing after the change (expected ~0.1 s).
+4. Cancel race: send a photo, CANCEL right after its ACK (the M7 is still processing it), then a
+   full `--mix` session: `m7_discards` goes up by one and the new results match the new photos.
+5. Old behaviour unchanged: 60 s timeout (red steady), button ignored in PROC_WAIT, `NAK BUSY`.
+
+**Results (7 Dec):**
+
+| Test | Result |
+|------|--------|
+| 1. Baseline, without the pipeline | RESULT 840 ms after the last ACK |
+| 2. Same answers | `check_board_cnn.py --mix`: PASS, every box and score equal to TFLite (3 runs) |
+| 3. Speed-up | RESULT **150 ms** after the last ACK (= the last photo's detect 146 ms + CNN 3 ms), 5.6× shorter |
+| 4. Cancel race | CANCEL 0.5 ms after the ACK while the M7 was processing that photo: `session_id` 1 → 2, the M7 discarded the result (`m7_discards` = 1, `res_sid[0]` not stamped); the next session PASS with `result_sid` = 2 |
+| 5. Live, with the button | camera session `MATCH 4/6`; 60 s armed without photos → red steady, then one press → armed again |
 
 ---
 
@@ -1138,6 +1272,23 @@ course proj/
 
 **Stretch goals**
 - **MDMA** feeds and drains the JPEG codec, so the M4 does even less copying.
-- **Pipelining:** the M7 analyses photo k while the M4 receives photo k+1.
+- ~~Pipelining~~: done (7.10).
 - **On-board camera** (OV7670/OV2640 on the **DCMI** interface) for a fully standalone device.
 - CNN face detector (ST Model Zoo) compared against Viola-Jones.
+
+---
+
+## 13. Design history
+
+The repository history keeps every version; tags mark the larger steps. On GitHub, pick a
+tag in the branch menu to see the code and documents exactly as they were.
+
+| Step | What changed | Measured effect |
+|------|--------------|-----------------|
+| M5 / clocks | JPEG decode + shrink on the M4; 64 → 400/200 MHz | 242 KB photo in 3.0 s (6.0 s at 64 MHz) |
+| M8 | Viola-Jones on the M7: `-O2` for the vision code, inlined rectangle sums, precomputed corner offsets | 575 → 99 ms per photo, boxes unchanged |
+| M10 | int8 CNN on the M7 (X-CUBE-AI) | 3 ms per photo, scores = TFLite exactly |
+| M11 | LED state machine; result shown until the next press | — |
+| Models 2 and 3 | more sittings of you (home, then classroom) + side-light augmentation | classroom: `NO_MATCH 0/6` → `MATCH 6/6` |
+| **Tag `v1-batch`** | the M7 processes all 6 photos after the last one has arrived | RESULT 840 ms after the last ACK |
+| **Tag `v2-pipeline`** (7.10) | the M7 processes each photo while the next one arrives; session numbers on every result | RESULT 150 ms after the last ACK |

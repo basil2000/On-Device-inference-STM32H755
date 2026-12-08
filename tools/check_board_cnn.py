@@ -124,7 +124,8 @@ def main():
               f"{res['us'][slot] / 1000:5.1f}  {res['us_cls'][slot] / 1000:4.2f}  {'MATCH' if same else 'DIFFERENT'}")
     expect = "MATCH" if yes >= 4 else "NO_MATCH"
     ok &= res["decision"] == expect and res["yes"] == yes
-    print(f"\nboard: RESULT {res['decision']} {res['yes']}/6   Mac: {expect} {yes}/6")
+    print(f"\nboard: RESULT {res['decision']} {res['yes']}/6   Mac: {expect} {yes}/6   "
+          f"(RESULT {res['wait_ms']:.0f} ms after the last ACK)")
     print(f"{'PASS' if ok else 'FAIL'}: board scores {'=' if ok else '!='} TFLite int8 scores; "
           f"CNN {min(res['us_cls'].values()) / 1000:.2f}-{max(res['us_cls'].values()) / 1000:.2f} ms per photo")
     return 0 if ok else 1

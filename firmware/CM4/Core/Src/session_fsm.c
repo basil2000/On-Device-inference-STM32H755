@@ -10,16 +10,18 @@
   *    #1  BOOT        init done                -> WAIT_CM7 (session_init)
   *    #2  WAIT_CM7    EV_CM7_READY / cm7_ready -> send READY, IDLE
   *    #3  WAIT_CM7    3 s                      -> send ERR CM7, ERROR
-  *    #4  IDLE        EV_BTN                   -> n = 0, slots cleared, job_id++, ARMED
+  *    #4  IDLE        EV_BTN                   -> n = 0, mask = 0, DMB, session_id++, ARMED
   *    #5  IDLE        PHOTO_* frame            -> NAK <slot> - NOT_ARMED
   *    #6  ARMED       PHOTO_* frame            -> FSM-3, reset inactivity timer
-  *    #7  ARMED       EV_PHOTO_OK [n < 5]      -> set slot bit, n++
+  *    #7  ARMED       EV_PHOTO_OK [n < 5]      -> DMB, set slot bit, DMB, ring HSEM_JOB, n++
+  *                                                (the M7 processes the photo while the next
+  *                                                 one arrives, DESIGN.md 7.10)
   *    #8  ARMED       EV_PHOTO_FAIL            -> (FSM-3 already sent the NAK)
-  *    #9  ARMED       EV_PHOTO_OK [n == 5]     -> set bit 5, status = PENDING, DMB,
-  *                                                ring HSEM_JOB, PROC_WAIT
+  *    #9  ARMED       EV_PHOTO_OK [n == 5]     -> as #7, then PROC_WAIT
   *    #10 ARMED       EV_BTN / CANCEL          -> FSM-3 abort, CANCELLED, IDLE
   *    #11 ARMED       60 s without data        -> FSM-3 abort, ERR TIMEOUT, ERROR
-  *    #12 PROC_WAIT   EV_RESULT [DONE]         -> send results, SHOW_RESULT:
+  *    #12 PROC_WAIT   EV_RESULT [DONE]         -> (only if result_sid == session_id)
+  *                                                send results, SHOW_RESULT:
   *                                                6 x "FACE <slot> x y w h <score>" or
   *                                                    "FACE <slot> NONE",
   *                                                6 x "TIME <slot> <detect us> <classify us>",
@@ -31,6 +33,8 @@
   *    #17 SHOW_RESULT EV_BTN                   -> same as #4
   *    #18 ERROR       3 s                      -> IDLE
   *    #18b ERROR      EV_BTN                   -> same as #4 (one press starts again)
+  *  Cancel (#10), timeout (#11) and errors (#3, #13) also retire the session:
+  *  mask = 0, DMB, session_id++, so results the M7 is still producing are ignored.
   *  LEDs (FSM-5): READY green, ARMED yellow, PROC_WAIT yellow blinking; the
   *  outcome (MATCH green blinking, NO_MATCH red blinking, ERROR red) stays
   *  until the next ARMED, also while the session is back in IDLE.
@@ -103,33 +107,50 @@ static int is_photo_frame(uint8_t t)
   return t == FT_PHOTO_START || t == FT_PHOTO_CHUNK || t == FT_PHOTO_END;
 }
 
+static void new_session(void);
+
 void session_init(void)                                          /* row 1 */
 {
   photo_rx_init();
+  /* Session numbers start at 1: the M7 clears the mailbox (all result stamps 0)
+     before it releases the M4, so 0 always means "no session" (DESIGN.md 7.10). */
+  new_session();
   enter(S_WAIT_CM7);              /* READY is sent once the M7 is ready */
+}
+
+/* Start a new session number (DESIGN.md 7.10). Clear the slots FIRST, then
+   change the number: the M7 must never see the new number together with the
+   old session's slot bits (it would process old photos as new ones). */
+static void new_session(void)
+{
+  SHARED_CTRL->slot_valid_mask = 0;
+  __DMB();
+  SHARED_CTRL->session_id++;
+  __DMB();
 }
 
 static void arm(void)                                            /* row 4 */
 {
   n = 0;
-  SHARED_CTRL->slot_valid_mask = 0;   /* clear the 6 photo slots */
   SHARED_CTRL->status = JOB_NONE;
-  SHARED_CTRL->job_id++;
+  new_session();
   photo_rx_reset();
   last_activity_ms = HAL_GetTick();
   serial_send_line("ARMED");
   enter(S_ARMED);
 }
 
-static void to_idle(const char *line)
+static void to_idle(const char *line)             /* cancel: retire the session */
 {
+  new_session();
   photo_rx_reset();
   if (line) serial_send_line(line);
   enter(S_IDLE);
 }
 
-static void to_error(const char *line)
+static void to_error(const char *line)            /* error: retire the session */
 {
+  new_session();
   photo_rx_reset();
   serial_send_line(line);
   enter(S_ERROR);
@@ -222,24 +243,28 @@ static void on_photo_ok(const event_t *ev)                       /* rows 7, 9 */
 {
   if (state != S_ARMED || ev->slot != n || n >= NUM_SLOTS) return;
 
+  /* Publish slot n (DESIGN.md 7.10): its pixels are written (finalize), then
+     the bit that says "ready", then the doorbell. */
+  __DMB();
   SHARED_CTRL->slot_valid_mask |= (uint8_t)(1U << n);
+  __DMB();
+  if (HAL_HSEM_FastTake(HSEM_JOB) == HAL_OK)
+  {
+    HAL_HSEM_Release(HSEM_JOB, 0);     /* -> HSEM1 interrupt on the M7: "go and look" */
+  }
   n++;
 
   if (n == NUM_SLOTS)                                            /* row 9 */
   {
-    SHARED_CTRL->status = JOB_PENDING;
-    __DMB();                      /* slots + status in memory before the M7 looks */
-    if (HAL_HSEM_FastTake(HSEM_JOB) == HAL_OK)
-    {
-      HAL_HSEM_Release(HSEM_JOB, 0);   /* -> HSEM1 interrupt on the M7 */
-    }
-    enter(S_PROC_WAIT);
+    enter(S_PROC_WAIT);                /* the M7 has at most the last photo left */
   }
 }
 
 static void on_result(void)                                      /* rows 12, 13 */
 {
   if (state != S_PROC_WAIT) return;
+  if (SHARED_CTRL->result_sid != SHARED_CTRL->session_id) return;   /* an old session's */
+  __DMB();                             /* the stamp first, then the data it vouches for */
 
   if (SHARED_CTRL->status == JOB_DONE)
   {

@@ -165,7 +165,7 @@ int main(void)
   parser_init();
   button_init();
   serial_init();      /* start circular DMA reception from the Mac */
-  led_init();         /* yellow on: starting */
+  led_init();         /* LEDs off while starting (PAT_BOOT) */
   session_init();     /* WAIT_CM7: READY is sent once the M7 says it is ready */
   /* USER CODE END 2 */
 

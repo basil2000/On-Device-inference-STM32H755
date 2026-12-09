@@ -243,6 +243,9 @@ the M4 could not keep up with the JPEG codec interrupt.
 | M7 stack + heap | DTCM | 4 KB reserved (heap/stack check), the rest of DTCM free |
 | **Total** | | **≈ 550 KB of ~1 MB** |
 
+Section 14 lists every buffer one by one, with its address, who writes and reads it, and
+the sizes of the CNN model and the face-detector tables.
+
 The hit list is sized generously (a 160×120 photo gives about 100 raw hits); it can
 shrink if the CNN needs the room.
 
@@ -1292,3 +1295,89 @@ tag in the branch menu to see the code and documents exactly as they were.
 | Models 2 and 3 | more sittings of you (home, then classroom) + side-light augmentation | classroom: `NO_MATCH 0/6` → `MATCH 6/6` |
 | **Tag `v1-batch`** | the M7 processes all 6 photos after the last one has arrived | RESULT 840 ms after the last ACK |
 | **Tag `v2-pipeline`** (7.10) | the M7 processes each photo while the next one arrives; session numbers on every result | RESULT 150 ms after the last ACK |
+
+---
+
+## 14. Memory reference: every buffer, table and model
+
+One place to look up where each piece of data lives. Sizes come from the source code.
+Addresses come from the Debug builds' map files (`firmware/CM4/Debug/firmware_CM4.map`,
+`firmware/CM7/Debug/firmware_CM7.map`); they move a little whenever the code changes.
+
+The M4 sees the D2 SRAMs at `0x1000_0000` as well as at `0x3000_0000` (same memory, two
+addresses). Its linker script uses the `0x1000_0000` addresses; `shared.h` uses the
+`0x3000_0000` ones so both cores share the same numbers. So SRAM2 at `0x1002_0000` is the
+same memory as `0x3002_0000`.
+
+### 14.1 RAM: every buffer
+
+| Buffer | Declared in | Core | RAM | Address | Size | Written by | Read by | Holds data for |
+|--------|-------------|------|-----|---------|------|------------|---------|----------------|
+| `rx_ring` | `serial.c` | M4 | SRAM2 | `0x1002_3418` | 16 384 B | DMA (UART bytes) | `serial_poll` | until read (circular) |
+| `hdr` | `parser_fsm.c` | M4 | SRAM2 | `0x1002_0380` | 6 B | `parser_feed` | `parser_feed` (decode + frame CRC) | one frame |
+| `payload` | `parser_fsm.c` | M4 | SRAM2 | `0x1002_039C` | 4 096 B | `parser_feed` | frame CRC; `on_start`, `on_chunk`, `on_end` (through `ev->data`) | one frame |
+| `q` (event queue) | `evq.c` | M4 | SRAM2 | `0x1002_00B4` | 512 B (32 × 16 B) | `evq_push` (main loop and interrupts) | `evq_pop` (queue-drain loop) | until popped |
+| `chunk_buf[2]` | `photo_rx_fsm.c` | M4 | SRAM2 | `0x1002_139C` | 2 × 4 096 B | `on_chunk` (`memcpy` from `payload`) | file CRC; JPEG codec | until the codec has used it (`chunk_busy`) |
+| `xmap`, `ymap` | `shrink.c` | M4 | SRAM2 | `0x1002_7428`, `0x1002_8428` | 2 × 4 096 B | `shrink_begin` | `shrink_feed` | one photo |
+| `sum` | `shrink.c` | M4 | SRAM2 | `0x1002_9428` | 38 400 B (19 200 × u16) | `shrink_feed` | `shrink_finish` | one photo |
+| `cnt` | `shrink.c` | M4 | SRAM2 | `0x1003_2A28` | 19 200 B (19 200 × u8) | `shrink_feed` | `shrink_finish` | one photo |
+| other M4 variables (state machines, `g_diag`, ...) | various | M4 | SRAM2 | — | ~1.1 KB | — | — | always |
+| M4 stack (+ heap) | linker script | M4 | SRAM2 | top, `0x1004_0000` down | 8 704 B reserved | — | — | always |
+| `out_buf[2]` | `photo_rx_fsm.c` (section `.sram3`) | M4 | **SRAM3** | `0x1004_0000` | 2 × 12 288 B | JPEG codec (through the HAL interrupt) | `shrink_feed` | one 12 KB batch of pixels |
+| `FRAME_STORE->px[6]` (image slots) | `shared.h` (fixed pointer) | both | **SRAM1** | `0x3000_0000` | 6 × 19 200 B | `shrink_finish` (M4) | `process_slot` (M7), `DUMP` | one session |
+| `SHARED_CTRL` (mailbox) | `shared.h` (fixed pointer) | both | **SRAM4** | `0x3800_0000` | 160 B | both cores | both cores | always |
+| `frame` (copy of one slot) | `job_fsm.c` | M7 | AXI SRAM | `0x2404_5D60` | 19 200 B | `process_slot` (copy from SRAM1) | equalize, detect | one photo |
+| `level` (pyramid level) | `haar_detect.c` | M7 | AXI SRAM | `0x2400_131C` | 19 200 B | resize | integral images | one pyramid level |
+| `isum` (integral image) | `haar_detect.c` | M7 | AXI SRAM | `0x2400_5E1C` | 77 924 B (161 × 121 × u32) | integral | Haar stumps | one pyramid level |
+| `isq` (squared integral image) | `haar_detect.c` | M7 | AXI SRAM | `0x2401_8E80` | 77 924 B | integral | window variance | one pyramid level |
+| `hits`, `label` | `haar_detect.c` | M7 | AXI SRAM | `0x2402_BEE4`, `0x2402_FEE4` | 16 384 + 8 192 B (2 048 hits) | detector | grouping | one photo |
+| grouping arrays (`cls_of_root`, `ax`, `ay`, `aw`, `ah`, `cnt`, `avg`) | `haar_detect.c` | M7 | AXI SRAM | `0x2403_1EE4` … | 65 536 B | grouping | grouping | one photo |
+| resize tables (`xs0`, `xs1`, `xw`) | `resize.c` | M7 | AXI SRAM | `0x2404_1EE8` … | 1 920 B | resize | resize | one pyramid level |
+| `crop` (64×64 face) | `job_fsm.c` | M7 | AXI SRAM | `0x2404_4D4C` | 4 096 B | `vj_crop` | normalize into the CNN input | one photo |
+| `face_act` (CNN activations, incl. input and output) | `job_fsm.c` | M7 | AXI SRAM | `0x2404_2680` | 9 932 B | X-CUBE-AI runtime | X-CUBE-AI runtime | one CNN run |
+| X-CUBE-AI runtime state | X-CUBE-AI library | M7 | AXI SRAM | — | ~5 KB | — | — | always |
+| M7 stack + heap | linker script | M7 | DTCM | top, `0x2002_0000` down | 4 096 B reserved (the rest of DTCM is free for it) | — | — | always |
+
+### 14.2 RAM: totals per region
+
+| RAM | Address | Size | Used | Used for |
+|-----|---------|------|------|----------|
+| SRAM1 | `0x3000_0000` | 128 KB | 115 200 B (88 %) | the 6 image slots |
+| SRAM2 | `0x3002_0000` | 128 KB | 104 872 B (80 %): 96 068 B variables + 100 B initialised data + 8 704 B stack/heap | all M4 variables |
+| SRAM3 | `0x3004_0000` | 32 KB | 24 576 B (75 %) | JPEG codec output |
+| SRAM4 | `0x3800_0000` | 64 KB | 160 B | mailbox |
+| AXI SRAM | `0x2400_0000` | 512 KB | 305 504 B (58 %): 300 652 B variables + 4 852 B initialised data | all M7 variables, vision and CNN buffers |
+| DTCM | `0x2000_0000` | 128 KB | 4 096 B reserved | M7 stack (grows down from `0x2002_0000`) |
+
+### 14.3 Flash
+
+| Flash | Address | Size | Used | Contents |
+|-------|---------|------|------|----------|
+| Bank 1 (M7) | `0x0800_0000` | 1 MB | 168 284 B (16 %) | code 40 104 B; read-only data 122 664 B, of which the Haar cascade (`stumps` 116 520 B + `stages` 200 B) and the CNN weights (4 040 B); initial values 4 852 B |
+| Bank 2 (M4) | `0x0810_0000` | 1 MB | 58 416 B (6 %) | code 56 488 B; read-only data 1 164 B; vector table 664 B; initial values 100 B |
+
+### 14.4 The models
+
+| Model | Stored in | Size | Working RAM | Time per photo |
+|-------|-----------|------|-------------|----------------|
+| Face detector: OpenCV `haarcascade_frontalface_default` (`Common/vision/cascade_frontalface.c`) | flash bank 1 | 116 720 B (stumps + stages) | ~280 KB AXI SRAM (14.1, M7 vision rows) | 80–190 ms, more for bigger faces (99 ms on the M8 test photos) |
+| Verification CNN: `ml/out/face_cnn_int8.tflite` through X-CUBE-AI (`firmware/CM7/X-CUBE-AI/App/`) | flash bank 1 | 3 505 parameters, 4 036 B of int8 weights | 9 932 B activations (includes the 4 096 B input and the 1 B output) | ~3 ms |
+
+CNN figures from `face_generate_report.txt`: input 64×64×1 int8, output 1 int8
+(P(me) = (q + 128) / 256), 205 554 multiply-accumulates per run.
+
+### 14.5 One photo, from the Mac to the M7
+
+Default camera photo: 1920×1080, JPEG quality 90, about 242 KB.
+
+| Stage | Size | Where | Whole photo in memory at once? |
+|-------|------|-------|--------------------------------|
+| JPEG file | ~242 KB | Mac | yes (on the Mac) |
+| Frames on the cable | START (16 B) + ~60 CHUNKs (≤ 4 108 B each) + END (16 B) | `rx_ring` → `payload` | no: one frame at a time |
+| JPEG chunks for the codec | ≤ 4 096 B each | `chunk_buf[0/1]` | no: at most 2 chunks |
+| Decoded pixels | 1920×1080, 4:2:0 = ~3.1 MB (8 160 blocks of 16×16, 384 B each) | `out_buf[0/1]` | no: 12 KB (32 blocks) at a time, ~255 batches |
+| Shrink totals | crop 1440×1080 → 160×120; 9×9 = 81 pixels per cell | `sum`, `cnt` | yes: 57 600 B |
+| Final slot | 160×120 grayscale = 19 200 B | `FRAME_STORE->px[slot]` | yes |
+| M7 working copy | 19 200 B | `frame` | yes |
+| Face crop for the CNN | 64×64 = 4 096 B | `crop`, then `face_act` | yes |
+| CNN result | 1 B score + face box | `SHARED_CTRL` | yes |
